@@ -1427,6 +1427,22 @@ Sys do_ioctl_termios(int fd, uint32_t req, uint64_t arg) {
   return tcsetattr(fd, act, &lt) == 0 ? Sys::ok() : Sys::fail(d::err(errno));
 }
 
+// TIOCGETD and TIOCSETD: Darwin's TTYDISC (0) is Linux's N_TTY, the only line
+// discipline a host pty has. stty asks for it before changing terminal modes.
+Sys do_ioctl_ldisc(int fd, uint32_t req, uint64_t arg) {
+  if (!arg || !vm::range_in_guest(arg, 4)) return Sys::fail(d::EFAULT_);
+  struct termios lt{};
+  if (tcgetattr(fd, &lt) != 0) return Sys::fail(d::err(errno));
+  if (req == 0x4004741au) {  // TIOCGETD
+    int32_t ldisc = 0;       // TTYDISC
+    memcpy(gp<void>(arg), &ldisc, 4);
+    return Sys::ok();
+  }
+  int32_t ldisc = 0;
+  memcpy(&ldisc, gp<const void>(arg), 4);
+  return ldisc == 0 ? Sys::ok() : Sys::fail(d::ENXIO_);
+}
+
 Sys do_getdirentries64(const uint64_t* a) {
   int64_t base = 0;
   int e = 0;
@@ -2531,6 +2547,8 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       const int fd = static_cast<int>(a[0]);
       if (req == 0x40487413u || req == 0x80487414u || req == 0x80487415u || req == 0x80487416u)
         return do_ioctl_termios(fd, req, a[2]);
+      if (req == 0x4004741au || req == 0x8004741bu)  // TIOCGETD, TIOCSETD
+        return do_ioctl_ldisc(fd, req, a[2]);
       if (req == 0x40087468u)  // TIOCGWINSZ
         return host(ioctl(fd, 0x5413, gp<void>(a[2])));
       if (req == 0x80087467u)  // TIOCSWINSZ
