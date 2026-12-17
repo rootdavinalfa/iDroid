@@ -1,9 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // execve of #! scripts: the kernel starts the interpreter with the script path and the
-// caller's arguments, passing at most one optional argument from the #! line.
+// caller's arguments, passing at most one optional argument from the #! line. The test
+// binary is copied to a temporary path and used as its own interpreter, so the test needs
+// no /bin/sh or other interpreter (iOS firmware has none).
 #include <errno.h>
 #include <fcntl.h>
+#include <limits.h>
+#include <mach-o/dyld.h>
+#include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -20,56 +25,113 @@ static void run_child(void) {
   _exit(127);
 }
 
-static int write_script(const char* path, const char* text) {
-  int fd = open(path, O_WRONLY | O_TRUNC, 0755);
-  if (fd < 0) return -1;
-  ssize_t n = (ssize_t)strlen(text);
-  ssize_t w = write(fd, text, n);
-  close(fd);
-  return w == n && chmod(path, 0755) == 0 ? 0 : -1;
+// When the kernel starts the copied test binary as an interpreter, argv is
+// [interpreter, optional-arg?, script-path, original argv[1..]].
+static void interpret(int argc, char** argv) {
+  int i = 1;
+  if (i < argc && !strcmp(argv[i], "-opt")) ++i;
+  if (i < argc) ++i;  // the script path
+  const int n = argc - i;
+  if (i >= 2 && !strcmp(argv[1], "-opt")) _exit(n == 1 && !strcmp(argv[i], "one") ? 11 : 3);
+  if (n == 0) _exit(7);
+  if (n == 2 && !strcmp(argv[i], "one") && !strcmp(argv[i + 1], "two")) _exit(9);
+  _exit(3);
 }
 
-int main(void) {
+static int copy_self(int out) {
+  char raw[PATH_MAX], self[PATH_MAX];
+  uint32_t size = sizeof raw;
+  if (_NSGetExecutablePath(raw, &size) != 0 || !realpath(raw, self)) return -1;
+  int in = open(self, O_RDONLY);
+  if (in < 0) return -1;
+  char buf[8192];
+  ssize_t n;
+  while ((n = read(in, buf, sizeof buf)) > 0) {
+    ssize_t off = 0;
+    while (off < n) {
+      ssize_t w = write(out, buf + off, (size_t)(n - off));
+      if (w < 0) {
+        close(in);
+        return -1;
+      }
+      off += w;
+    }
+  }
+  close(in);
+  return n < 0 ? -1 : 0;
+}
+
+static int write_script(const char* path, const char* shebang) {
+  int fd = open(path, O_WRONLY | O_TRUNC, 0755);
+  if (fd < 0) return -1;
+  const size_t len = strlen(shebang);
+  ssize_t w = write(fd, shebang, len);
+  close(fd);
+  return w == (ssize_t)len && chmod(path, 0755) == 0 ? 0 : -1;
+}
+
+int main(int argc, char** argv) {
+  if (strstr(argv[0], "abi-shebang-interp-")) interpret(argc, argv);
+
+  char interp[] = "/tmp/abi-shebang-interp-XXXXXX";
+  int interp_fd = mkstemp(interp);
+  if (interp_fd < 0) {
+    REC("interp file", "errno=%d", errno);
+    ABI_END();
+    return 0;
+  }
+  if (copy_self(interp_fd) != 0 || fchmod(interp_fd, 0755) != 0) {
+    REC("copy self", "failed");
+    close(interp_fd);
+    unlink(interp);
+    ABI_END();
+    return 0;
+  }
+  close(interp_fd);
+
   char path[] = "/tmp/abi-shebang-XXXXXX";
   int fd = mkstemp(path);
   if (fd < 0) {
     REC("script file", "errno=%d", errno);
+    unlink(interp);
     ABI_END();
     return 0;
   }
   close(fd);
 
-  if (write_script(path, "#!/bin/sh\nexit 7\n") != 0) {
-    REC("write script", "failed");
-    unlink(path);
-    ABI_END();
-    return 0;
-  }
+  char shebang[PATH_MAX + 16];
+  snprintf(shebang, sizeof shebang, "#!%s\n", interp);
   g_script = path;
   g_argv[0] = path;
   g_argv[1] = NULL;
-  abi_child("shebang exit", run_child);
+  if (write_script(path, shebang) != 0) {
+    REC("write script", "failed");
+  } else {
+    abi_child("shebang exit", run_child);
+  }
 
-  if (write_script(path, "#!/bin/sh\n[ \"$1\" = one ] && [ \"$2\" = two ] && exit 9\nexit 3\n") != 0) {
+  g_argv[0] = path;
+  g_argv[1] = (char*)"one";
+  g_argv[2] = (char*)"two";
+  g_argv[3] = NULL;
+  if (write_script(path, shebang) != 0) {
     REC("write args script", "failed");
   } else {
-    g_argv[0] = path;
-    g_argv[1] = "one";
-    g_argv[2] = "two";
-    g_argv[3] = NULL;
     abi_child("shebang arguments", run_child);
   }
 
-  if (write_script(path, "#!/bin/sh -e\n[ \"$1\" = one ] && exit 11\nexit 3\n") != 0) {
-    REC("write -e script", "failed");
+  snprintf(shebang, sizeof shebang, "#!%s -opt\n", interp);
+  g_argv[0] = path;
+  g_argv[1] = (char*)"one";
+  g_argv[2] = NULL;
+  if (write_script(path, shebang) != 0) {
+    REC("write -opt script", "failed");
   } else {
-    g_argv[0] = path;
-    g_argv[1] = "one";
-    g_argv[2] = NULL;
     abi_child("shebang optional argument", run_child);
   }
 
   unlink(path);
+  unlink(interp);
   ABI_END();
   return 0;
 }
