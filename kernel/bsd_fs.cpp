@@ -447,9 +447,9 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
                    uint64_t size, uint64_t options, int fd = -1, bool dir_only = false, bool listed = false) {
   uint32_t al[6];  // bitmapcount|reserved, common, vol, dir, file, fork
   memcpy(al, gp<uint8_t>(alist), 24);
-  uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4];
+  uint32_t common = al[1], vol = al[2], dir = al[3], file = al[4], fork = al[5];
   ILOG(kTrap, "  getattrlist %s common %#x vol %#x dir %#x file %#x fork %#x opts %#llx size %llu", guest_path, common,
-       vol, dir, file, al[5], (unsigned long long)options, (unsigned long long)size);
+       vol, dir, file, fork, (unsigned long long)options, (unsigned long long)size);
   const bool nofollow = !dir_only && (options & (kFsoptNoFollow | kFsoptNoFollowAny)) != 0;
   struct stat st;
   int r = fd >= 0 ? fstat(fd, &st) : nofollow ? lstat(host_path, &st) : stat(host_path, &st);
@@ -460,17 +460,26 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   d::apply_guest_mode(st, host_path, fd, !nofollow, need_owner, need_mode);
   bool returned = common & 0x80000000u;
   const uint32_t kCmnKnown = 0x7FFFFFFFu, kDirKnown = 0x3F, kFileKnown = 0x37FF & ~0x800u;
+  const bool use_fork = (options & 0x20 /*FSOPT_ATTR_CMN_EXTENDED*/) != 0;
+  // ATTR_CMNEXT_RELPATH and ATTR_CMNEXT_LINKID are the extended common attributes
+  // getattrlist uses in the fork group when FSOPT_ATTR_CMN_EXTENDED is set.
+  const uint32_t kCmnExtKnown = 0x4u /*RELPATH*/ | 0x10u /*LINKID*/;
   uint32_t vol_known = 0x80000000u | 0x1 | 0x2 | 0x4 | 0x8 | 0x10 | 0x20 | 0x40 | 0x80 | 0x100 |
                        0x200 | 0x400 | 0x800 | 0x1000 | 0x2000 | 0x4000 | 0x8000 | 0x10000 | 0x20000 | 0x40000 |
                        0x80000 | 0x100000 | 0x200000 | 0x400000 | 0x800000 | 0x10000000 | 0x20000000 | 0x40000000;
-  if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) || (vol & ~vol_known))) {
-    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x", guest_path,
-         common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown);
+  if ((!use_fork && (fork & 0x1FFCu /*ATTR_CMNEXT_VALIDMASK*/)) ||
+      (use_fork && (fork & 0x3u /*ATTR_FORK_VALIDMASK*/)))
+    return Sys::fail(d::EINVAL_);
+  if (!returned && ((common & ~kCmnKnown) || (dir & ~kDirKnown) || (file & ~kFileKnown) || (vol & ~vol_known) ||
+                    (use_fork && (fork & ~kCmnExtKnown)))) {
+    ILOG(kMissing, "getattrlist %s: unsupported attrs common %#x vol %#x dir %#x file %#x fork %#x", guest_path,
+         common & ~kCmnKnown, vol & ~vol_known, dir & ~kDirKnown, file & ~kFileKnown,
+         use_fork ? fork & ~kCmnExtKnown : 0);
     return Sys::fail(d::EINVAL_);
   }
   bool is_dir = S_ISDIR(st.st_mode);
   uint32_t rc = common & kCmnKnown, rv = vol & vol_known, rd = is_dir ? dir & kDirKnown : 0,
-           rf = is_dir ? 0 : file & kFileKnown;
+           rf = is_dir ? 0 : file & kFileKnown, rfk = use_fork ? fork & kCmnExtKnown : 0;
   // Size of the fixed part, to place variable data after it.
   uint32_t fixed = 4 + (returned ? 20 : 0);
   for (int b = 0; b < 31; ++b)
@@ -488,6 +497,8 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   static const uint8_t kFile[14] = {4, 8, 8, 4, 4, 4, 4, 4, 8, 8, 8, 0, 8, 8};
   for (int b = 0; b < 14; ++b)
     if (rf & (1u << b)) fixed += kFile[b];
+  if (rfk & 0x4u /*ATTR_CMNEXT_RELPATH*/) fixed += 8;   // attrreference
+  if (rfk & 0x10u /*ATTR_CMNEXT_LINKID*/) fixed += 8;  // uint64
 
   AttrOut o{gp<uint8_t>(buf), static_cast<uint32_t>(size), 4, fixed, false};
   // ATTR_CMN_ERROR comes right after the returned set, out of bit order, and only when
@@ -496,7 +507,7 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
   // its four bytes stay counted in the fixed part (XNU's attr_pack_common).
   const bool error_packed = (rc & 0x20000000u) && (!returned || (options & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/));
   if (returned) {
-    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, 0};
+    uint32_t set[5] = {(error_packed ? rc : rc & ~0x20000000u) | 0x80000000u, rv, rd, rf, rfk};
     o.put(set, 20);
   }
   if (error_packed) o.put32(0);
@@ -683,6 +694,17 @@ Sys do_getattrlist(const char* host_path, const char* guest_path, uint64_t alist
         case 0x1000: case 0x2000: o.put64(0); break;
       }
     }
+  }
+  if (rfk) {
+    // Packed after the file attributes, as XNU's attr_pack_common_extended does.
+    if (rfk & 0x4u) {  // ATTR_CMNEXT_RELPATH: path within the mount, leading slash
+      const char* rel = guest_path;
+      size_t ml = strlen(mnt.on);
+      if (ml > 1 && strncmp(guest_path, mnt.on, ml) == 0) rel = guest_path[ml] ? guest_path + ml : "/";
+      if (!rel[0]) rel = "/";
+      o.ref(rel, static_cast<uint32_t>(strlen(rel) + 1));
+    }
+    if (rfk & 0x10u) o.put64(st.st_ino);  // ATTR_CMNEXT_LINKID
   }
   uint32_t total = o.var;
   if (o.overflow && !(options & 0x4 /*FSOPT_REPORT_FULLSIZE*/)) total = static_cast<uint32_t>(size);
