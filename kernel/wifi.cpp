@@ -1068,8 +1068,8 @@ bool associated() {
 
 int open_kev_socket() {
   int pair[2];
-  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0, pair) != 0) return -1;
-  int write_fd = fcntl(pair[1], F_DUPFD_CLOEXEC, 920);
+  if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_NONBLOCK, 0, pair) != 0) return -1;
+  int write_fd = fcntl(pair[1], F_DUPFD, 920);
   close(pair[1]);
   if (write_fd < 0) {
     close(pair[0]);

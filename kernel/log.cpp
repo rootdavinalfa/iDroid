@@ -51,12 +51,12 @@ void log_init() {
     path[n] = 0;
     int fd = open(path, O_WRONLY | O_APPEND | O_CLOEXEC);
     if (fd >= 0) {
-      dup3(fd, kLogFd, O_CLOEXEC);
+      dup3(fd, kLogFd, 0);
       close(fd);
       return;
     }
   }
-  dup3(2, kLogFd, O_CLOEXEC);
+  dup3(2, kLogFd, 0);
 }
 
 bool is_log_file(int fd, const char* path) {

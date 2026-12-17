@@ -1,0 +1,6 @@
+F_SETFD cloexec: exit 40
+inherited fd: exit 41
+F_DUPFD_CLOEXEC: exit 40
+posix_spawn closes cloexec: exit 40
+posix_spawn keeps inherited: exit 41
+end: reached

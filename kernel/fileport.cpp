@@ -52,10 +52,10 @@ unsigned nshared;
 
 bool private_pair(int& first, int& second, int minimum = kPrivate) {
   int pair[2];
-  if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0) return false;
-  first = fcntl(pair[0], F_DUPFD_CLOEXEC, minimum);
-  if (first < 0 && minimum > kPrivate) first = fcntl(pair[0], F_DUPFD_CLOEXEC, kPrivate);
-  second = fcntl(pair[1], F_DUPFD_CLOEXEC, kPrivate);
+  if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) < 0) return false;
+  first = fcntl(pair[0], F_DUPFD, minimum);
+  if (first < 0 && minimum > kPrivate) first = fcntl(pair[0], F_DUPFD, kPrivate);
+  second = fcntl(pair[1], F_DUPFD, kPrivate);
   close(pair[0]);
   close(pair[1]);
   if (first >= 0 && second >= 0) return true;
@@ -151,7 +151,7 @@ struct Received {
 int queue_file(int fd) {
   int pair[2];
   if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) < 0) return -1;
-  int result = send_packet(pair[0], {}, fd) ? fcntl(pair[1], F_DUPFD_CLOEXEC, kPrivate) : -1;
+  int result = send_packet(pair[0], {}, fd) ? fcntl(pair[1], F_DUPFD, kPrivate) : -1;
   int error = errno;
   close(pair[0]);
   close(pair[1]);
@@ -194,7 +194,7 @@ void* serve(void*) {
     }
     if (reply < 0) continue;
     if (op == Op::Store) {
-      int fd = fcntl(req.fds[1], F_DUPFD_CLOEXEC, kPrivate);
+      int fd = fcntl(req.fds[1], F_DUPFD, kPrivate);
       if (fd < 0) error = errno;
       else {
         if (h.key) close(h.fd);
@@ -382,7 +382,7 @@ uint64_t keep(int fd) {
     return 0;
   }
   std::lock_guard<std::mutex> lock(local_lock);
-  int copy = queued ? queue_file(fd) : fcntl(fd, F_DUPFD_CLOEXEC, kPrivate);
+  int copy = queued ? queue_file(fd) : fcntl(fd, F_DUPFD, kPrivate);
   if (copy < 0) return 0;
   uint64_t key = 0;
   {

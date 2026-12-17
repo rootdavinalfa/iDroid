@@ -500,7 +500,7 @@ int checked_write_open(const char* name, int flags, mode_t mode, bool& created) 
         errno = error;
         return fd;
       }
-      pinned = fcntl(path, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      pinned = fcntl(path, F_DUPFD, fileport::kPrivate);
       int error = errno;
       close(path);
       if (pinned < 0) {
@@ -652,8 +652,8 @@ int locked_open(ThreadHost* th, const char* name, int flags, mode_t mode, int op
   {
     Hold hold(g_open_lock);
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair)) return -1;
-    receiver = fcntl(pair[0], F_DUPFD_CLOEXEC, fileport::kPrivate);
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair)) return -1;
+    receiver = fcntl(pair[0], F_DUPFD, fileport::kPrivate);
     int error = errno;
     close(pair[0]);
     if (receiver < 0) {
@@ -2608,6 +2608,7 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
           if (!out_fd_ptr) return Sys::fail(d::EINVAL_);
           int pfd[2];
           if (pipe2(pfd, O_CLOEXEC) != 0) return Sys::fail(d::err(errno));
+          fcntl(pfd[1], F_SETFD, 0);
           // Keep the write end open so the fsevents reader thread blocks idle instead of spinning on EOF.
           static int g_fsevents_wr[8];
           static int g_fsevents_n = 0;

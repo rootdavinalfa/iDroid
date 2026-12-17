@@ -262,7 +262,7 @@ bool connect_host(int fd) {
 }
 
 int dial() {
-  int fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+  int fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
   if (fd >= 0 && !connect_host(fd)) {
     ::close(fd);
     return -1;
@@ -316,7 +316,10 @@ bool exchange(int fd, const gpulink::Request& rq, const void* struct_in, gpulink
     if (rp.struct_out_size) bytes.assign(recv_buf + sizeof rp, recv_buf + n);
     else bytes.clear();
   }
-  if (ok && passed) *passed = got;
+  if (ok && passed) {
+    if (got >= 0) fcntl(got, F_SETFD, 0);  // kernel-internal GPU file, not a guest descriptor
+    *passed = got;
+  }
   else if (got >= 0) ::close(got);
   return ok;
 }
@@ -443,11 +446,11 @@ int take_plain() {
       return fd;
     }
     // fork 必须看到所有已创建的连接，包括正在连接或等回复的。收发期间不持锁。
-    fd = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
+    fd = socket(AF_UNIX, SOCK_SEQPACKET, 0);
     if (fd < 0) return -1;
     // A low fd can serve this call but cannot be cached across spawn's CLOEXEC_DEFAULT.
     if (fd < fileport::kPrivate) {
-      const int high = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+      const int high = fcntl(fd, F_DUPFD, fileport::kPrivate);
       if (high >= 0) {
         ::close(fd);
         fd = high;

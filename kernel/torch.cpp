@@ -454,7 +454,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   int guest_fd = -1;
   int pair[2];
   if (accmode == O_RDWR) {
-    if (socketpair(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0, pair) != 0) return -1;
+    if (socketpair(AF_UNIX, SOCK_SEQPACKET, 0, pair) != 0) return -1;
     int one = 1;
     if (setsockopt(pair[0], SOL_SOCKET, SO_PASSCRED, &one, sizeof one) != 0) {
       const int err = errno;
@@ -467,7 +467,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
     guest_fd = pair[1];
   } else {
     // O_DIRECT packet-mode pipes preserve exact record framing on one-way opens.
-    if (pipe2(pair, O_CLOEXEC | O_DIRECT) != 0) return -1;
+    if (pipe2(pair, O_DIRECT) != 0) return -1;
     if (accmode == O_RDONLY) {
       guest_fd = pair[0];
       worker_fd = pair[1];
@@ -478,7 +478,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   }
   fcntl(worker_fd, F_SETFL, fcntl(worker_fd, F_GETFL) | O_NONBLOCK);
   if (nonblock) fcntl(guest_fd, F_SETFL, fcntl(guest_fd, F_GETFL) | O_NONBLOCK);
-  if (!cloexec) fcntl(guest_fd, F_SETFD, 0);
+  if (cloexec) fcntl(guest_fd, F_SETFD, FD_CLOEXEC);
 
   struct stat gst{};
   const bool have_stat = fstat(guest_fd, &gst) == 0;
@@ -493,7 +493,7 @@ int open_device(int accmode, bool cloexec, bool nonblock) {
   int wake = -1;
   uint32_t initial_gen = 0;
   if (accmode != O_WRONLY) {
-    wake = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    wake = eventfd(0, EFD_NONBLOCK);
     if (wake < 0) {
       const int err = errno;
       close(worker_fd);

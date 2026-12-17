@@ -576,7 +576,7 @@ int register_edge(int i, int fd) {
 
 int watch_edge(int i, int replace_fd = -1) {
   Hold eh(g_edge_lock);
-  int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD_CLOEXEC, kEdgeFdMin);
+  int fd = fcntl(static_cast<int>(g_knotes[i].kev.ident), F_DUPFD, kEdgeFdMin);
   if (fd < 0) return d::err(errno);
   int err = register_edge(i, fd);
   if (err) {
@@ -928,7 +928,7 @@ void* proc_main(void*) {
 void start_threads() {
   if (g_threads_started) return;
   g_threads_started = true;
-  g_epoll = epoll_create1(EPOLL_CLOEXEC);
+  g_epoll = epoll_create1(0);
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);

@@ -31,6 +31,7 @@
 #include <cstdio>
 #include <cstring>
 #include <string_view>
+#include <vector>
 
 #include "commpage.h"
 #include "cred.h"
@@ -503,7 +504,7 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
     img.ino = st.st_ino;
     img.size = static_cast<uint64_t>(st.st_size);
     img.mtime_ns = static_cast<int64_t>(st.st_mtim.tv_sec) * 1000000000 + st.st_mtim.tv_nsec;
-    img.fd = fcntl(fd, F_DUPFD_CLOEXEC, fileport::kPrivate);
+    img.fd = fcntl(fd, F_DUPFD, fileport::kPrivate);
   }
   if (fd >= 0) close(fd);
   if (g_image_fd >= 0) close(g_image_fd);
@@ -1255,6 +1256,8 @@ bool poll_children() {
   return running;
 }
 
+static void close_cloexec_fds();
+
 // posix_spawn(pid_t* pid, const char* path, struct _posix_spawn_args_desc* adesc,
 //             char** argv, char** envp)
 trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
@@ -1655,6 +1658,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (setexec) note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
+  close_cloexec_fds();
   exec_image(gpath, argv, envp);
 }
 
@@ -1745,6 +1749,30 @@ trap::Sys fork() {
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
+// Close the guest descriptors marked FD_CLOEXEC before loading a new image. Kernel-owned
+// descriptors never carry FD_CLOEXEC, so only the guest's own are closed here.
+static void close_cloexec_fds() {
+  DIR* d = opendir("/proc/self/fd");
+  if (!d) return;
+  const int self_fd = dirfd(d);
+  std::vector<int> close_fds;
+  while (dirent* e = readdir(d)) {
+    if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+    char* end = nullptr;
+    long v = strtol(e->d_name, &end, 10);
+    if (!end || *end || v < 0 || v > INT32_MAX || static_cast<int>(v) == self_fd) continue;
+    const int fd = static_cast<int>(v);
+    const int fl = fcntl(fd, F_GETFD);
+    if (fl >= 0 && (fl & FD_CLOEXEC)) close_fds.push_back(fd);
+  }
+  closedir(d);
+  for (int fd : close_fds) {
+    kevent::fd_closed(fd);
+    trap::net_fd_closed(fd);
+    trap::close_guest_slot(fd);
+  }
+}
+
 // execve(path, argv, envp)
 trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   char hpath[path::kMax], canonical[path::kMax];
@@ -1767,6 +1795,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   trap::reset_sync_after_fork();
   note_exec();
   trap::necp_reset(trap::NecpReset::Exec);
+  close_cloexec_fds();
   exec_image(canonical, argv, envp);
 }
 

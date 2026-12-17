@@ -2431,7 +2431,7 @@ Sys open_socket(int domain, int type, int protocol) {
         return Sys::ok(fd);
       }
     }
-    int fd = eventfd(0, EFD_CLOEXEC | EFD_NONBLOCK);
+    int fd = eventfd(0, EFD_NONBLOCK);
     if (fd >= 0) {
       set_inert_ctl(fd, false);
       meta_install_fresh(fd, false);
@@ -2441,8 +2441,8 @@ Sys open_socket(int domain, int type, int protocol) {
   if (domain == 32 && protocol == 2) {
     // Keep the other end of the inert kernel control socket outside the guest's fd range.
     int pair[2];
-    if (socketpair(AF_UNIX, SOCK_DGRAM | SOCK_CLOEXEC, 0, pair)) return Sys::fail(d::err(errno));
-    int keep = fcntl(pair[1], F_DUPFD_CLOEXEC, 900);
+    if (socketpair(AF_UNIX, SOCK_DGRAM, 0, pair)) return Sys::fail(d::err(errno));
+    int keep = fcntl(pair[1], F_DUPFD, 900);
     close(pair[1]);
     if (keep < 0) { close(pair[0]); return Sys::fail(d::EMFILE_); }
     set_inert_ctl(pair[0], true);
@@ -3472,7 +3472,7 @@ void start_route_watch() {
   int fd = -1;
   if (access((home + "/network-v4").c_str(), F_OK) == 0 ||
       access((home + "/network-dns").c_str(), F_OK) == 0) {
-    fd = inotify_init1(IN_CLOEXEC | IN_NONBLOCK);
+    fd = inotify_init1(IN_NONBLOCK);
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
