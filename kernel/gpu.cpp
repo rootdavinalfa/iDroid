@@ -202,8 +202,9 @@ std::vector<int> g_plain;      // idle
 std::vector<int> g_plain_all;  // includes sockets being connected or waiting for a reply
 
 // The surface RAM's file here: -1 before the first ask, -2 where the host has none.
+// Published atomically because guest flag syscalls inspect it without taking g_ram_lock.
 std::mutex g_ram_lock;
-int g_ram_fd = -1;
+std::atomic<int> g_ram_fd{-1};
 uint64_t g_ram_size = 0;
 
 // This process's client at the host (g_lock).
@@ -969,8 +970,9 @@ bool present_surface(uint32_t surface, bool* copied, uint64_t since_ns, uint64_t
 bool surface_ram(int* fd, uint64_t* size) {
   if (g_host.empty()) return false;
   std::lock_guard<std::mutex> hold(g_ram_lock);
-  if (g_ram_fd == -1) {
-    g_ram_fd = -2;
+  int cached = g_ram_fd.load(std::memory_order_relaxed);
+  if (cached == -1) {
+    g_ram_fd.store(-2, std::memory_order_relaxed);
     const int link = dial();
     if (link >= 0) {
       gpulink::Request rq{};
@@ -980,19 +982,23 @@ bool surface_ram(int* fd, uint64_t* size) {
       std::vector<uint8_t> bytes;
       int file = -1;
       if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        g_ram_fd = file;
+        g_ram_fd.store(file, std::memory_order_release);
         g_ram_size = rp.out[0];
+        cached = file;
       } else if (file >= 0) {
         ::close(file);
       }
       ::close(link);
     }
   }
-  if (g_ram_fd < 0) return false;
-  *fd = g_ram_fd;
+  if (cached < 0) cached = g_ram_fd.load(std::memory_order_acquire);
+  if (cached < 0) return false;
+  *fd = cached;
   *size = g_ram_size;
   return true;
 }
+
+bool is_internal_fd(int fd) { return fd >= 0 && fd == g_ram_fd.load(std::memory_order_acquire); }
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
 

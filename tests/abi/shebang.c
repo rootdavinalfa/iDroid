@@ -145,6 +145,32 @@ int main(int argc, char** argv) {
     abi_child("shebang non-executable interpreter", run_errno_child);
   }
 
+  char fifo[] = "/tmp/abi-shebang-fifo-XXXXXX";
+  int fifo_tmp = mkstemp(fifo);
+  if (fifo_tmp >= 0) {
+    close(fifo_tmp);
+    unlink(fifo);
+  }
+  if (fifo_tmp >= 0 && mkfifo(fifo, 0700) == 0 && chmod(fifo, 0755) == 0) {
+    g_script = fifo;
+    g_argv[0] = fifo;
+    g_argv[1] = NULL;
+    abi_child("shebang fifo target", run_errno_child);
+
+    snprintf(shebang, sizeof shebang, "#!%s\n", fifo);
+    g_script = path;
+    g_argv[0] = path;
+    g_argv[1] = NULL;
+    if (write_script(path, shebang) != 0) {
+      REC("write fifo interpreter script", "failed");
+    } else {
+      abi_child("shebang fifo interpreter", run_errno_child);
+    }
+    unlink(fifo);
+  } else {
+    REC("fifo fixture", "failed");
+  }
+
   unlink(path);
   unlink(interp);
   ABI_END();

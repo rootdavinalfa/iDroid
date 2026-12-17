@@ -111,6 +111,8 @@ gpulink::SwapResult swap_surface(uint32_t surface, uint64_t since_ns, uint64_t p
 //
 // The surface RAM's file, open in this process, and its size: false where the host has none.
 bool surface_ram(int* fd, uint64_t* size);
+// Whether `fd` is the process's persistent surface RAM descriptor.
+bool is_internal_fd(int fd);
 // A CPU's lock of surface `id`, one a block in place was asked for: returns once its pages
 // hold what the GPU drew; a lock that writes has the GPU read them again.
 void surface_lock(uint32_t id, bool read_only);

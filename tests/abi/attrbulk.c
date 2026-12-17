@@ -29,10 +29,11 @@ struct BulkRecord {
 
 static unsigned char g_buf[4096];
 
-// Resets the directory offset, runs one bulk listing, and returns its entry count or -errno.
-static int ask(int dirfd, attrgroup_t common, attrgroup_t vol, attrgroup_t fork,
-               unsigned long options) {
-  lseek(dirfd, 0, SEEK_SET);
+// Runs one bulk listing and returns its entry count or -errno. Only ask() resets the
+// directory offset, so the invalid requests and the final count can prove nothing was
+// consumed by a refused request.
+static int ask_raw(int dirfd, attrgroup_t common, attrgroup_t vol, attrgroup_t fork,
+                   unsigned long options) {
   struct attrlist al = {0};
   al.bitmapcount = ATTR_BIT_MAP_COUNT;
   al.commonattr = common;
@@ -42,6 +43,12 @@ static int ask(int dirfd, attrgroup_t common, attrgroup_t vol, attrgroup_t fork,
   errno = 0;
   int n = getattrlistbulk(dirfd, &al, g_buf, sizeof g_buf, options);
   return n < 0 ? -errno : n;
+}
+
+static int ask(int dirfd, attrgroup_t common, attrgroup_t vol, attrgroup_t fork,
+               unsigned long options) {
+  lseek(dirfd, 0, SEEK_SET);
+  return ask_raw(dirfd, common, vol, fork, options);
 }
 
 int main(void) {
@@ -104,13 +111,15 @@ int main(void) {
   }
 
   // Incompatible requests fail before any directory entry is consumed.
-  REC("bulk missing returned attrs", "%d", ask(dirfd, ATTR_CMN_NAME, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
+  lseek(dirfd, 0, SEEK_SET);
+  REC("bulk missing returned attrs", "%d",
+      ask_raw(dirfd, ATTR_CMN_NAME, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
   REC("bulk missing name", "%d",
-      ask(dirfd, ATTR_CMN_RETURNED_ATTRS, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
+      ask_raw(dirfd, ATTR_CMN_RETURNED_ATTRS, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
   REC("bulk volume group", "%d",
-      ask(dirfd, common, ATTR_VOL_INFO, 0, FSOPT_ATTR_CMN_EXTENDED));
+      ask_raw(dirfd, common, ATTR_VOL_INFO, 0, FSOPT_ATTR_CMN_EXTENDED));
   REC("bulk entries after invalid requests", "%d",
-      ask(dirfd, common, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
+      ask_raw(dirfd, common, 0, fork, FSOPT_ATTR_CMN_EXTENDED));
 
   close(dirfd);
   unlink(path);

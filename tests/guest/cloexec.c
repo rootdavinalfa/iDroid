@@ -1,13 +1,19 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
-// Close-on-exec flags on kernel-owned descriptors, range-wide CLOEXEC across exec, and
-// concurrent descriptor replacement during POSIX_SPAWN_SETEXEC.
+// Close-on-exec flags on kernel-owned descriptors, range-wide CLOEXEC across exec,
+// concurrent descriptor replacement during POSIX_SPAWN_SETEXEC, GPU surface RAM descriptor
+// survival, and spawn validation side effects (record locks, CHDIR-relative paths, FIFOs).
+#include <CoreFoundation/CoreFoundation.h>
+#include <IOSurface/IOSurfaceRef.h>
 #include <assert.h>
+#include <dlfcn.h>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
+#include <mach-o/dyld.h>
 #include <mach/mach.h>
 #include <pthread.h>
+#include <signal.h>
 #include <spawn.h>
 #include <stdatomic.h>
 #include <stdint.h>
@@ -17,6 +23,7 @@
 #include <sys/fileport.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/wait.h>
 #include <unistd.h>
 
 extern char** environ;
@@ -25,6 +32,8 @@ static const int kLogFdProbe = 1000;
 static const int kFileportProbe = 2000;
 static const int kCloexecProbe = 42;
 static const int kRaceTarget = 800;
+static const int kRaceNotifyRead = 801;
+static const int kRaceNotifyWrite = 802;
 
 static void assert_protected_flags(int fd) {
   errno = 0;
@@ -33,6 +42,34 @@ static void assert_protected_flags(int fd) {
   assert(ioctl(fd, FIOCLEX) == -1 && errno == EBADF);
   errno = 0;
   assert(ioctl(fd, FIONCLEX) == -1 && errno == EBADF);
+}
+
+static void check_surface(void) {
+  int width = 64, height = 32, bpe = 4, fmt = (int)'BGRA';
+  CFNumberRef w = CFNumberCreate(NULL, kCFNumberIntType, &width);
+  CFNumberRef h = CFNumberCreate(NULL, kCFNumberIntType, &height);
+  CFNumberRef bpen = CFNumberCreate(NULL, kCFNumberIntType, &bpe);
+  CFNumberRef fmtn = CFNumberCreate(NULL, kCFNumberIntType, &fmt);
+  const void* keys[] = {kIOSurfaceWidth, kIOSurfaceHeight, kIOSurfaceBytesPerElement,
+                        kIOSurfacePixelFormat};
+  const void* vals[] = {w, h, bpen, fmtn};
+  CFDictionaryRef props = CFDictionaryCreate(NULL, keys, vals, 4, &kCFTypeDictionaryKeyCallBacks,
+                                             &kCFTypeDictionaryValueCallBacks);
+  IOSurfaceRef surface = IOSurfaceCreate(props);
+  CFRelease(props);
+  CFRelease(w);
+  CFRelease(h);
+  CFRelease(bpen);
+  CFRelease(fmtn);
+  assert(surface != NULL);
+  assert(IOSurfaceLock(surface, 0, NULL) == 0);
+  size_t row = IOSurfaceGetBytesPerRow(surface);
+  uint8_t* base = (uint8_t*)IOSurfaceGetBaseAddress(surface);
+  assert(base != NULL && row >= (size_t)width * 4);
+  memset(base, 0x5a, row * (size_t)height);
+  assert(base[0] == 0x5a && base[row * (size_t)height - 1] == 0x5a);
+  assert(IOSurfaceUnlock(surface, 0, NULL) == 0);
+  CFRelease(surface);
 }
 
 static int check_after_range(const char* path) {
@@ -57,6 +94,10 @@ static int check_after_range(const char* path) {
   close(copy);
   close(file);
   assert(mach_port_deallocate(mach_task_self(), port) == KERN_SUCCESS);
+
+  // A range-wide CLOEXEC pass in the previous image must not have closed the cached
+  // surface RAM descriptor or left it stale for the new image's IOSurface allocation.
+  check_surface();
   puts("done");
   return 0;
 }
@@ -65,6 +106,7 @@ struct Race {
   int source;
   int target;
   int delay;
+  int notify;
   atomic_int ready;
   atomic_int start;
 };
@@ -77,11 +119,17 @@ static void* replace_target(void* arg) {
   for (volatile int i = 0; i < r->delay; ++i) {
   }
   assert(dup2(r->source, r->target) == r->target);
+  char done = 'x';
+  assert(write(r->notify, &done, 1) == 1);
   for (;;) pause();
   return NULL;
 }
 
 static int check_after_race(void) {
+  // Wait until the worker's dup2 completed, so a delayed worker is not mistaken for
+  // descriptor corruption in the new image.
+  char done = 0;
+  assert(read(kRaceNotifyRead, &done, 1) == 1 && done == 'x');
   struct stat st;
   assert(fstat(kRaceTarget, &st) == 0);
   char data[4] = {0};
@@ -110,7 +158,15 @@ static void race_round(const char* program, int delay) {
       assert(fd >= 0);
       assert(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
     }
-    struct Race race = {source, kRaceTarget, delay, 0, 0};
+    int note[2];
+    assert(pipe(note) == 0);
+    assert(dup2(note[0], kRaceNotifyRead) == kRaceNotifyRead);
+    assert(dup2(note[1], kRaceNotifyWrite) == kRaceNotifyWrite);
+    if (note[0] != kRaceNotifyRead) close(note[0]);
+    if (note[1] != kRaceNotifyWrite) close(note[1]);
+    assert(fcntl(kRaceNotifyRead, F_SETFD, 0) == 0);
+    assert(fcntl(kRaceNotifyWrite, F_SETFD, 0) == 0);
+    struct Race race = {source, kRaceTarget, delay, kRaceNotifyWrite, 0, 0};
     pthread_t thread;
     assert(pthread_create(&thread, NULL, replace_target, &race) == 0);
     while (!atomic_load_explicit(&race.ready, memory_order_acquire)) {
@@ -129,15 +185,202 @@ static void race_round(const char* program, int delay) {
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+static void self_path(const char* argv0, char* out, size_t cap) {
+  char raw[PATH_MAX], resolved[PATH_MAX];
+  uint32_t size = sizeof raw;
+  if (_NSGetExecutablePath(raw, &size) == 0 && realpath(raw, resolved))
+    snprintf(out, cap, "%s", resolved);
+  else if (realpath(argv0, resolved))
+    snprintf(out, cap, "%s", resolved);
+  else
+    snprintf(out, cap, "%s", argv0);
+}
+
+static void write_script_file(const char* path, const char* content) {
+  int fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0755);
+  assert(fd >= 0);
+  size_t len = strlen(content);
+  assert(write(fd, content, len) == (ssize_t)len);
+  assert(close(fd) == 0);
+  assert(chmod(path, 0755) == 0);
+}
+
+static void assert_record_lock_held(const char* path) {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    int fd = open(path, O_RDWR);
+    struct flock lock = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+    int held = fd >= 0 && fcntl(fd, F_GETLK, &lock) == 0 && lock.l_type == F_WRLCK;
+    if (fd >= 0) close(fd);
+    _exit(held ? 0 : 1);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void check_spawn_record_lock(const char* program) {
+  char dir[] = "/tmp/cloexec-lock-XXXXXX";
+  assert(mkdtemp(dir) != NULL);
+  char script[PATH_MAX], bad[PATH_MAX], interp[PATH_MAX], shebang[PATH_MAX + 16];
+  snprintf(script, sizeof script, "%s/locked", dir);
+  snprintf(bad, sizeof bad, "%s/bad", dir);
+  self_path(program, interp, sizeof interp);
+  snprintf(shebang, sizeof shebang, "#!%s\n", interp);
+  write_script_file(script, shebang);
+  write_script_file(bad, "#!/nonexistent-cloexec-interp\n");
+
+  struct flock wr = {.l_type = F_WRLCK, .l_whence = SEEK_SET};
+  int fd = open(script, O_RDWR);
+  assert(fd >= 0 && fcntl(fd, F_SETLK, &wr) == 0);
+  char* args[] = {script, (char*)"locked-script", NULL};
+  pid_t pid = 0;
+  int error = posix_spawn(&pid, script, NULL, NULL, args, environ);
+  assert(error == 0);
+  int status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert_record_lock_held(script);
+  close(fd);
+
+  int bfd = open(bad, O_RDWR);
+  assert(bfd >= 0 && fcntl(bfd, F_SETLK, &wr) == 0);
+  char* bad_args[] = {bad, (char*)"bad-script", NULL};
+  pid = 0;
+  error = posix_spawn(&pid, bad, NULL, NULL, bad_args, environ);
+  assert(error != 0);
+  assert_record_lock_held(bad);
+  close(bfd);
+
+  unlink(script);
+  unlink(bad);
+  rmdir(dir);
+}
+
+typedef int (*AddChdirFn)(posix_spawn_file_actions_t*, const char*);
+
+static void add_chdir_action(posix_spawn_file_actions_t* fa, const char* dir) {
+  AddChdirFn fn = (AddChdirFn)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addchdir");
+  if (!fn) fn = (AddChdirFn)dlsym(RTLD_DEFAULT, "posix_spawn_file_actions_addchdir_np");
+  if (fn) {
+    assert(fn(fa, dir) == 0);
+    return;
+  }
+  // The iOS SDK hides addchdir; append the same action in XNU's file-actions layout.
+  assert(posix_spawn_file_actions_addclose(fa, INT_MAX) == 0);
+  uint8_t* obj = (uint8_t*)*fa;
+  int count = 0;
+  memcpy(&count, obj + 4, sizeof count);
+  assert(count > 0);
+  uint8_t* act = obj + 8 + (size_t)(count - 1) * 1040;
+  memset(act, 0, 1040);
+  int type = 5;  // CHDIR
+  memcpy(act, &type, sizeof type);
+  size_t len = strlen(dir);
+  assert(len + 1 <= 1024);
+  memcpy(act + 8, dir, len + 1);
+}
+
+static void check_chdir_relative_spawn(const char* program) {
+  char root[] = "/tmp/cloexec-chdir-XXXXXX";
+  assert(mkdtemp(root) != NULL);
+  char a[PATH_MAX], b[PATH_MAX], bad[PATH_MAX], good[PATH_MAX], self[PATH_MAX];
+  snprintf(a, sizeof a, "%s/a", root);
+  snprintf(b, sizeof b, "%s/b", root);
+  snprintf(bad, sizeof bad, "%s/prog", a);
+  snprintf(good, sizeof good, "%s/prog", b);
+  assert(mkdir(a, 0755) == 0 && mkdir(b, 0755) == 0);
+  self_path(program, self, sizeof self);
+  write_script_file(bad, "#!/nonexistent-cloexec-interp\n");
+  assert(symlink(self, good) == 0);
+
+  // A script whose relative interpreter resolves under the CHDIR target, not the
+  // parent's original working directory.
+  char rel_script[PATH_MAX], rel_interp[PATH_MAX];
+  snprintf(rel_script, sizeof rel_script, "%s/rel", b);
+  snprintf(rel_interp, sizeof rel_interp, "%s/interp", b);
+  assert(symlink(self, rel_interp) == 0);
+  write_script_file(rel_script, "#!./interp\n");
+
+  char old_cwd[PATH_MAX];
+  assert(getcwd(old_cwd, sizeof old_cwd) != NULL);
+  assert(chdir(a) == 0);
+  char* args[] = {(char*)"prog", (char*)"chdir-child", NULL};
+  pid_t pid = 0;
+  int error = posix_spawn(&pid, "prog", NULL, NULL, args, environ);
+  assert(error != 0);
+
+  posix_spawn_file_actions_t fa;
+  assert(posix_spawn_file_actions_init(&fa) == 0);
+  add_chdir_action(&fa, b);
+  pid = 0;
+  error = posix_spawn(&pid, "prog", &fa, NULL, args, environ);
+  assert(error == 0);
+  int status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  char* rel_args[] = {(char*)"rel", (char*)"locked-script", NULL};
+  pid = 0;
+  error = posix_spawn(&pid, "rel", &fa, NULL, rel_args, environ);
+  assert(error == 0);
+  status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert(posix_spawn_file_actions_destroy(&fa) == 0);
+
+  assert(chdir(old_cwd) == 0);
+  unlink(bad);
+  unlink(good);
+  unlink(rel_script);
+  unlink(rel_interp);
+  rmdir(a);
+  rmdir(b);
+  rmdir(root);
+}
+
+static void check_fifo_spawn(void) {
+  char root[] = "/tmp/cloexec-fifo-XXXXXX";
+  assert(mkdtemp(root) != NULL);
+  char fifo[PATH_MAX], script[PATH_MAX], shebang[PATH_MAX + 8];
+  snprintf(fifo, sizeof fifo, "%s/fifo", root);
+  snprintf(script, sizeof script, "%s/script", root);
+  assert(mkfifo(fifo, 0700) == 0 && chmod(fifo, 0755) == 0);
+  snprintf(shebang, sizeof shebang, "#!%s\n", fifo);
+  write_script_file(script, shebang);
+
+  char* fifo_args[] = {fifo, NULL};
+  char* script_args[] = {script, NULL};
+  pid_t pid = 0;
+  alarm(5);
+  int error = posix_spawn(&pid, fifo, NULL, NULL, fifo_args, environ);
+  alarm(0);
+  assert(error == EACCES);
+  alarm(5);
+  error = posix_spawn(&pid, script, NULL, NULL, script_args, environ);
+  alarm(0);
+  assert(error == EACCES);
+
+  unlink(script);
+  unlink(fifo);
+  rmdir(root);
+}
+
 int main(int argc, char** argv) {
   if (argc == 3 && !strcmp(argv[1], "after-range")) return check_after_range(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "race-after")) return check_after_race();
+  if (argc == 3 && !strcmp(argv[2], "locked-script")) return 0;
+  if (argc == 2 && !strcmp(argv[1], "chdir-child")) return 0;
 
   assert_protected_flags(kLogFdProbe);
   assert_protected_flags(kFileportProbe);
+  check_fifo_spawn();
 
   const int delays[] = {0, 20, 60, 150, 400, 900, 2000, 5000, 12000, 30000, 100000, 200000, 300000};
   for (size_t i = 0; i < sizeof delays / sizeof delays[0]; ++i) race_round(argv[0], delays[i]);
+  check_spawn_record_lock(argv[0]);
+  check_chdir_relative_spawn(argv[0]);
 
   assert(fcntl(kCloexecProbe, F_GETFD) == -1 && errno == EBADF);
   int devnull = open("/dev/null", O_RDONLY);
@@ -149,6 +392,10 @@ int main(int argc, char** argv) {
   int file = mkstemp(path);
   assert(file >= 0 && write(file, "keep", 4) == 4);
   close(file);
+
+  // Initialise the persistent surface RAM descriptor (where a GPU host exists) before
+  // the range-wide CLOEXEC pass and verify surface allocation in the new image.
+  check_surface();
 
   for (int fd = 3; fd < 4096; ++fd) {
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);

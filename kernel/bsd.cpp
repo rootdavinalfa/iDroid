@@ -44,6 +44,7 @@
 #include "commpage.h"
 #include "cpu_topo.h"
 #include "fileport.h"
+#include "gpu.h"
 #include "lock.h"
 #include "hostlink.h"
 #include "identity.h"
@@ -1969,7 +1970,7 @@ bool is_internal_fd(int fd) {
   if (fd < 0) return false;
   return fd == kLogFd || is_open_receiver(fd) || fileport::is_internal_fd(fd) ||
          proc::is_image_fd(fd) || kevent::is_internal_fd(fd) || net_is_internal_fd(fd) ||
-         wifi::is_internal_fd(fd);
+         wifi::is_internal_fd(fd) || gpu::is_internal_fd(fd);
 }
 
 bool synthetic_device(const char* host_path) {
