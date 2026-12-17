@@ -38,6 +38,7 @@ HOST_TESTS="
   credtest
   proccredtest
   fdtest
+  cloexecslottest
   procsignaltest
   waittest
   socktest
@@ -148,7 +149,7 @@ if [ -x "$CXX" ]; then
   # Compile each shared kernel source once in parallel, then build all host tests in parallel.
   # --gc-sections: each test calls into the kernel's own files and drops what it does not use.
   KFLAGS="--target=aarch64-linux-android33 -std=gnu++20 -O2 -fno-exceptions -fno-rtti -ffunction-sections -fdata-sections -pthread"
-  for k in bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
+  for k in bsd bsd_aio bsd_fd bsd_fs bsd_lock bsd_net commpage counter cred darwin fileport hostlink \
            identity iokit iosurface ipc kevent log memobj mig path proc scaler sem sensors shm signals \
            torch vm wifi; do
     # shellcheck disable=SC2086
@@ -170,6 +171,7 @@ if [ -x "$CXX" ]; then
                           -Wl,--wrap=_ZN6idroid3shm4Lock4lockEv \
                           tests/host/proccredtest.cpp "$OBJ/proc.o" "$OBJ/cred.o" "$OBJ/shm.o" "$OBJ/counter.o"
   link_test fdtest         tests/host/fdtest.cpp "$OBJ/bsd_fd.o" "$OBJ/darwin.o" "$OBJ/path.o"
+  link_test cloexecslottest tests/host/cloexecslottest.cpp "$OBJ/bsd.o"
   link_test socktest       -Wl,--wrap=unlink tests/host/socktest.cpp "$OBJ/bsd_net.o" "$OBJ/shm.o" "$OBJ/counter.o" "$OBJ/darwin.o"
   link_test netiftest      tests/host/netiftest.cpp kernel/bsd_if.cpp "$OBJ/darwin.o"
   link_test stattest       tests/host/stattest.cpp "$OBJ/darwin.o" "$OBJ/path.o"
@@ -236,10 +238,15 @@ if [ "$TARGET" = local ]; then
     [ -f "$b" ] && chmod 755 "$b"
   done
 fi
-# fdtest, xattrtest and machotest need nothing of Android: without the NDK, this machine builds them.
+# fdtest, xattrtest, cloexecslottest and machotest need nothing of Android: without the NDK, this machine builds them.
 if [ "$TARGET" = local ] && [ ! -x build/host/fdtest ]; then
   "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti \
     tests/host/fdtest.cpp kernel/bsd_fd.cpp kernel/darwin.cpp kernel/path.cpp -o build/host/fdtest
+fi
+if [ "$TARGET" = local ] && [ ! -x build/host/cloexecslottest ]; then
+  "${CXX_HOST:-c++}" -std=gnu++20 -O2 -fno-exceptions -fno-rtti -pthread \
+    -ffunction-sections -fdata-sections -Wl,--gc-sections \
+    tests/host/cloexecslottest.cpp kernel/bsd.cpp -o build/host/cloexecslottest
 fi
 # socktest needs nothing of Android either.
 if [ "$TARGET" = local ] && [ ! -x build/host/socktest ]; then

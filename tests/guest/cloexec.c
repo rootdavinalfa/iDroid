@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 
 // Close-on-exec flags on kernel-owned descriptors, range-wide CLOEXEC across exec,
-// concurrent descriptor replacement during POSIX_SPAWN_SETEXEC, GPU surface RAM descriptor
-// survival, and spawn validation side effects (record locks, CHDIR-relative paths, FIFOs).
+// descriptor inheritance across POSIX_SPAWN_SETEXEC, GPU surface RAM descriptor survival,
+// spawn redirections after surface allocation, and spawn validation side effects (record
+// locks, CHDIR-relative paths and interpreters, FIFOs).
 #include <CoreFoundation/CoreFoundation.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <assert.h>
@@ -12,10 +13,8 @@
 #include <limits.h>
 #include <mach-o/dyld.h>
 #include <mach/mach.h>
-#include <pthread.h>
 #include <signal.h>
 #include <spawn.h>
-#include <stdatomic.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -31,9 +30,7 @@ extern char** environ;
 static const int kLogFdProbe = 1000;
 static const int kFileportProbe = 2000;
 static const int kCloexecProbe = 42;
-static const int kRaceTarget = 800;
-static const int kRaceNotifyRead = 801;
-static const int kRaceNotifyWrite = 802;
+static const int kSetexecKeep = 800;
 
 static void assert_protected_flags(int fd) {
   errno = 0;
@@ -102,80 +99,41 @@ static int check_after_range(const char* path) {
   return 0;
 }
 
-struct Race {
-  int source;
-  int target;
-  int delay;
-  int notify;
-  atomic_int ready;
-  atomic_int start;
-};
-
-static void* replace_target(void* arg) {
-  struct Race* r = arg;
-  atomic_store_explicit(&r->ready, 1, memory_order_release);
-  while (!atomic_load_explicit(&r->start, memory_order_acquire)) {
-  }
-  for (volatile int i = 0; i < r->delay; ++i) {
-  }
-  assert(dup2(r->source, r->target) == r->target);
-  char done = 'x';
-  assert(write(r->notify, &done, 1) == 1);
-  for (;;) pause();
-  return NULL;
-}
-
-static int check_after_race(void) {
-  // Wait until the worker's dup2 completed, so a delayed worker is not mistaken for
-  // descriptor corruption in the new image.
-  char done = 0;
-  assert(read(kRaceNotifyRead, &done, 1) == 1 && done == 'x');
+static int check_after_setexec(void) {
   struct stat st;
-  assert(fstat(kRaceTarget, &st) == 0);
+  assert(fstat(kLogFdProbe, &st) == 0);
+  assert(fstat(kFileportProbe, &st) == 0);
+  assert_protected_flags(kLogFdProbe);
+  assert_protected_flags(kFileportProbe);
+  assert(fstat(kSetexecKeep, &st) == 0);
   char data[4] = {0};
-  assert(pread(kRaceTarget, data, sizeof data, 0) == (ssize_t)sizeof data);
+  assert(pread(kSetexecKeep, data, sizeof data, 0) == (ssize_t)sizeof data);
   assert(memcmp(data, "keep", 4) == 0);
+  errno = 0;
+  assert(fcntl(kCloexecProbe, F_GETFD) == -1 && errno == EBADF);
   _exit(0);
 }
 
-static void race_round(const char* program, int delay) {
+static void setexec_round(const char* program) {
   pid_t child = fork();
   assert(child >= 0);
   if (!child) {
     alarm(5);
-    char path[] = "/tmp/cloexec-race.XXXXXX";
+    char path[] = "/tmp/cloexec-setexec.XXXXXX";
     int source = mkstemp(path);
     assert(source >= 0 && unlink(path) == 0);
     assert(write(source, "keep", 4) == 4);
+    assert(dup2(source, kSetexecKeep) == kSetexecKeep);
+    close(source);
+    assert(fcntl(kSetexecKeep, F_SETFD, 0) == 0);
     int devnull = open("/dev/null", O_RDONLY);
-    assert(devnull >= 0 && dup2(source, kRaceTarget) == kRaceTarget);
+    assert(devnull >= 0 && dup2(devnull, kCloexecProbe) == kCloexecProbe);
     close(devnull);
-    assert(fcntl(kRaceTarget, F_SETFD, FD_CLOEXEC) == 0);
-    // Many lower close-on-exec slots make the exec sweep take long enough for the
-    // worker to replace kRaceTarget before the sweep closes it.
-    for (int i = 0; i < 400; ++i) {
-      int fd = open("/dev/null", O_RDONLY);
-      assert(fd >= 0);
-      assert(fcntl(fd, F_SETFD, FD_CLOEXEC) == 0);
-    }
-    int note[2];
-    assert(pipe(note) == 0);
-    assert(dup2(note[0], kRaceNotifyRead) == kRaceNotifyRead);
-    assert(dup2(note[1], kRaceNotifyWrite) == kRaceNotifyWrite);
-    if (note[0] != kRaceNotifyRead) close(note[0]);
-    if (note[1] != kRaceNotifyWrite) close(note[1]);
-    assert(fcntl(kRaceNotifyRead, F_SETFD, 0) == 0);
-    assert(fcntl(kRaceNotifyWrite, F_SETFD, 0) == 0);
-    struct Race race = {source, kRaceTarget, delay, kRaceNotifyWrite, 0, 0};
-    pthread_t thread;
-    assert(pthread_create(&thread, NULL, replace_target, &race) == 0);
-    while (!atomic_load_explicit(&race.ready, memory_order_acquire)) {
-    }
-    atomic_store_explicit(&race.start, 1, memory_order_release);
+    assert(fcntl(kCloexecProbe, F_SETFD, FD_CLOEXEC) == 0);
     posix_spawnattr_t attr;
     assert(posix_spawnattr_init(&attr) == 0);
     assert(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC) == 0);
-    char* args[] = {(char*)program, (char*)"race-after", NULL};
+    char* args[] = {(char*)program, (char*)"setexec-after", NULL};
     pid_t pid = 0;
     int error = posix_spawn(&pid, program, NULL, &attr, args, environ);
     _exit(error ? 2 : 3);
@@ -328,6 +286,15 @@ static void check_chdir_relative_spawn(const char* program) {
   status = 0;
   assert(waitpid(pid, &status, 0) == pid);
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+
+  // The same script spawned by absolute path still resolves its relative interpreter
+  // in the child's CHDIR directory.
+  pid = 0;
+  error = posix_spawn(&pid, rel_script, &fa, NULL, rel_args, environ);
+  assert(error == 0);
+  status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
   assert(posix_spawn_file_actions_destroy(&fa) == 0);
 
   assert(chdir(old_cwd) == 0);
@@ -367,18 +334,64 @@ static void check_fifo_spawn(void) {
   rmdir(root);
 }
 
+static void check_spawn_redirection(const char* program) {
+  char path[] = "/tmp/cloexec-redir.XXXXXX";
+  int fd = mkstemp(path);
+  assert(fd >= 0 && write(fd, "open", 4) == 4);
+  close(fd);
+  int pipefd[2];
+  assert(pipe(pipefd) == 0);
+  assert(write(pipefd[1], "dup!", 4) == 4);
+  int source = fcntl(pipefd[0], F_DUPFD, 30);
+  assert(source >= 30);
+  close(pipefd[0]);
+
+  posix_spawn_file_actions_t fa;
+  assert(posix_spawn_file_actions_init(&fa) == 0);
+  assert(posix_spawn_file_actions_adddup2(&fa, source, 4) == 0);
+  char* dup_args[] = {(char*)program, (char*)"spawn-redir-dup", NULL};
+  pid_t pid = 0;
+  int error = posix_spawn(&pid, program, &fa, NULL, dup_args, environ);
+  assert(error == 0);
+  int status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert(posix_spawn_file_actions_destroy(&fa) == 0);
+
+  assert(posix_spawn_file_actions_init(&fa) == 0);
+  assert(posix_spawn_file_actions_addopen(&fa, 4, path, O_RDONLY, 0) == 0);
+  char* open_args[] = {(char*)program, (char*)"spawn-redir-open", NULL};
+  pid = 0;
+  error = posix_spawn(&pid, program, &fa, NULL, open_args, environ);
+  assert(error == 0);
+  status = 0;
+  assert(waitpid(pid, &status, 0) == pid);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  assert(posix_spawn_file_actions_destroy(&fa) == 0);
+
+  close(source);
+  close(pipefd[1]);
+  unlink(path);
+}
+
 int main(int argc, char** argv) {
   if (argc == 3 && !strcmp(argv[1], "after-range")) return check_after_range(argv[2]);
-  if (argc == 2 && !strcmp(argv[1], "race-after")) return check_after_race();
+  if (argc == 2 && !strcmp(argv[1], "setexec-after")) return check_after_setexec();
   if (argc == 3 && !strcmp(argv[2], "locked-script")) return 0;
   if (argc == 2 && !strcmp(argv[1], "chdir-child")) return 0;
+  if (argc == 2 && !strcmp(argv[1], "spawn-redir-dup")) {
+    char data[4] = {0};
+    return read(4, data, sizeof data) == (ssize_t)sizeof data && !memcmp(data, "dup!", 4) ? 0 : 1;
+  }
+  if (argc == 2 && !strcmp(argv[1], "spawn-redir-open")) {
+    char data[4] = {0};
+    return read(4, data, sizeof data) == (ssize_t)sizeof data && !memcmp(data, "open", 4) ? 0 : 1;
+  }
 
   assert_protected_flags(kLogFdProbe);
   assert_protected_flags(kFileportProbe);
   check_fifo_spawn();
-
-  const int delays[] = {0, 20, 60, 150, 400, 900, 2000, 5000, 12000, 30000, 100000, 200000, 300000};
-  for (size_t i = 0; i < sizeof delays / sizeof delays[0]; ++i) race_round(argv[0], delays[i]);
+  setexec_round(argv[0]);
   check_spawn_record_lock(argv[0]);
   check_chdir_relative_spawn(argv[0]);
 
@@ -396,6 +409,7 @@ int main(int argc, char** argv) {
   // Initialise the persistent surface RAM descriptor (where a GPU host exists) before
   // the range-wide CLOEXEC pass and verify surface allocation in the new image.
   check_surface();
+  check_spawn_redirection(argv[0]);
 
   for (int fd = 3; fd < 4096; ++fd) {
     (void)fcntl(fd, F_SETFD, FD_CLOEXEC);

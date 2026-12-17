@@ -981,12 +981,28 @@ bool surface_ram(int* fd, uint64_t* size) {
       gpulink::Reply rp{};
       std::vector<uint8_t> bytes;
       int file = -1;
-      if (exchange(link, rq, nullptr, rp, bytes, &file) && rp.result == 0 && file >= 0 && rp.out[0] != 0) {
-        g_ram_fd.store(file, std::memory_order_release);
-        g_ram_size = rp.out[0];
-        cached = file;
-      } else if (file >= 0) {
-        ::close(file);
+      if (exchange(link, rq, nullptr, rp, bytes, &file)) {
+        if (rp.result == 0 && file >= 0 && rp.out[0] != 0) {
+          // Move it into the private descriptor range before it can shadow a low guest
+          // descriptor that spawn file actions must still be able to redirect.
+          if (file < fileport::kPrivate) {
+            const int high = fcntl(file, F_DUPFD, fileport::kPrivate);
+            if (high >= 0) {
+              ::close(file);
+              file = high;
+            } else {
+              ::close(file);
+              file = -1;
+            }
+          }
+          if (file >= 0) {
+            g_ram_fd.store(file, std::memory_order_release);
+            g_ram_size = rp.out[0];
+            cached = file;
+          }
+        } else if (file >= 0) {
+          ::close(file);
+        }
       }
       ::close(link);
     }

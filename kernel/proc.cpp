@@ -1367,12 +1367,12 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[1]);
   const uint64_t* desc = a[2] ? reinterpret_cast<const uint64_t*>(a[2]) : nullptr;
   const uint64_t fa = desc ? desc[3] : 0;
-  // A relative spawn with a CHDIR file action resolves in the child's new cwd. Simulate
-  // the action's directory chain for the synchronous validation below without changing
-  // the parent's cwd.
+  // A spawn with CHDIR file actions resolves relative paths and shebang interpreters
+  // in the child's new cwd. Simulate the directory chain for the synchronous validation
+  // below without changing the parent's cwd.
   char effective_cwd[path::kMax];
   const char* resolve_base = nullptr;
-  if (fa && gpath && gpath[0] != '/') {
+  if (fa && gpath) {
     const char* cur = path::cwd();
     snprintf(effective_cwd, sizeof effective_cwd, "%s", (cur && cur[0]) ? cur : "/");
     int count = 0;
