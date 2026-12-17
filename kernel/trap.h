@@ -83,6 +83,7 @@ void init_status_lock();
 int spawn_open(const char* name, int flags, unsigned mode);
 Sys checked_truncate(const char* name, int64_t length);
 bool is_open_receiver(int fd);
+bool is_internal_fd(int fd);
 bool begin_open_exec();
 void end_open_exec();
 void open_before_fork();
@@ -91,6 +92,7 @@ void open_after_fork(bool child);
 // Serialize close and replacement against file range operations.
 void reset_fd_slots_after_fork();
 int close_guest_slot(int fd);
+int close_cloexec_guest_slot(int fd);
 int replace_guest_slot(int from, int to, int flags);
 
 // Shared (fsid, inode) -> guest path cache in shm (bsd_fs.cpp), used by fsgetpath /

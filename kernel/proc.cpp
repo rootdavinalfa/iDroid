@@ -518,6 +518,87 @@ void record_exec_image(const char* gpath, char* canonical_out, size_t canonical_
   if (canonical_out && canonical_cap) snprintf(canonical_out, canonical_cap, "%s", stored);
 }
 
+// The interpreter of a #! script, with the /var/jb fallbacks for a root that lacks /bin.
+// Returns 0 or the errno the requested interpreter would fail with.
+static int resolve_interpreter(const char* interp, char* resolved, size_t cap) {
+  char host[path::kMax];
+  int e = path::resolve(interp, true, host);
+  if (!e && access(host, X_OK) != 0) e = d::err(errno);
+  if (!e) {
+    snprintf(resolved, cap, "%s", interp);
+    return 0;
+  }
+  const char* fallback = nullptr;
+  if (!strcmp(interp, "/bin/sh")) fallback = "/var/jb/bin/sh";
+  else if (!strcmp(interp, "/bin/bash")) fallback = "/var/jb/bin/bash";
+  else if (!strcmp(interp, "/usr/bin/env")) fallback = "/var/jb/usr/bin/env";
+  if (fallback) {
+    char fhost[path::kMax];
+    if (path::resolve(fallback, true, fhost) == 0 && access(fhost, X_OK) == 0) {
+      snprintf(resolved, cap, "%s", fallback);
+      return 0;
+    }
+  }
+  return e;
+}
+
+// Parses a #! header into its interpreter and optional argument.
+static bool parse_shebang(char* hdr, ssize_t n, char* interp, size_t interp_cap, char* opt,
+                          size_t opt_cap) {
+  if (n < 2 || hdr[0] != '#' || hdr[1] != '!') return false;
+  hdr[n] = '\0';
+  char* nl = strpbrk(hdr, "\r\n");
+  if (nl) *nl = '\0';
+  char* p = hdr + 2;
+  while (*p == ' ' || *p == '\t') ++p;
+  if (!*p) return false;
+  char* end = p;
+  while (*end && *end != ' ' && *end != '\t') ++end;
+  size_t ilen = static_cast<size_t>(end - p);
+  if (ilen >= interp_cap) return false;
+  memcpy(interp, p, ilen);
+  interp[ilen] = '\0';
+  opt[0] = '\0';
+  if (*end) {
+    p = end + 1;
+    while (*p == ' ' || *p == '\t') ++p;
+    size_t olen = strlen(p);
+    while (olen && (p[olen - 1] == ' ' || p[olen - 1] == '\t')) --olen;
+    if (olen >= opt_cap) return false;
+    memcpy(opt, p, olen);
+    opt[olen] = '\0';
+  }
+  return true;
+}
+
+// Checks an exec target and every #! interpreter it names can be executed, before the
+// old image is replaced. Returns 0 or the errno execve would fail with.
+static int validate_exec_image(const char* path_in) {
+  char path_buf[path::kMax];
+  snprintf(path_buf, sizeof path_buf, "%s", path_in);
+  for (int depth = 0; depth < 4; ++depth) {
+    char host_path[path::kMax];
+    int e = path::resolve(path_buf, true, host_path);
+    if (e) return e;
+    if (access(host_path, X_OK) != 0) return d::err(errno);
+    int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
+    if (sfd < 0) {
+      // Spawn file actions may free slots before exec_image opens the image.
+      if (errno == EMFILE || errno == ENFILE) return 0;
+      return d::err(errno);
+    }
+    char hdr[256];
+    ssize_t n = read(sfd, hdr, sizeof hdr - 1);
+    close(sfd);
+    char interp[path::kMax], opt[path::kMax];
+    if (!parse_shebang(hdr, n, interp, sizeof interp, opt, sizeof opt)) return 0;
+    char resolved[path::kMax];
+    if ((e = resolve_interpreter(interp, resolved, sizeof resolved)) != 0) return e;
+    snprintf(path_buf, sizeof path_buf, "%s", resolved);
+  }
+  return 0;
+}
+
 void exec_image(const char* path_in, const char* const* argv_in, const char* const* envp_in) {
   // Copy everything that may live in the old image first.
   char path_buf[path::kMax];
@@ -540,47 +621,22 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     char hdr[256];
     ssize_t n = read(sfd, hdr, sizeof hdr - 1);
     close(sfd);
-    if (n < 2 || hdr[0] != '#' || hdr[1] != '!') break;
-    hdr[n] = '\0';
-    char* nl = strpbrk(hdr, "\r\n");
-    if (nl) *nl = '\0';
-    char* p = hdr + 2;
-    while (*p == ' ' || *p == '\t') ++p;
-    if (!*p) break;
-    char* interp = p;
-    while (*p && *p != ' ' && *p != '\t') ++p;
-    char* opt = nullptr;
-    if (*p) {
-      *p++ = '\0';
-      while (*p == ' ' || *p == '\t') ++p;
-      if (*p) {
-        opt = p;
-        char* end = opt + strlen(opt);
-        while (end > opt && (end[-1] == ' ' || end[-1] == '\t')) *--end = '\0';
-      }
+    char interp[path::kMax], opt[path::kMax];
+    if (!parse_shebang(hdr, n, interp, sizeof interp, opt, sizeof opt)) break;
+    char resolved_interp[path::kMax];
+    if (int e = resolve_interpreter(interp, resolved_interp, sizeof resolved_interp)) {
+      logf("ikernel: cannot exec %s: interpreter %s: errno %d", path_buf, interp, e);
+      on_exit(127 << 8);
+      _exit(127);
     }
-    const char* resolved_interp = interp;
-    char check_host[path::kMax];
-    if (path::resolve(resolved_interp, true, check_host) != 0 || access(check_host, R_OK) != 0) {
-      if (strcmp(interp, "/bin/sh") == 0 &&
-          path::resolve("/var/jb/bin/sh", true, check_host) == 0 && access(check_host, R_OK) == 0) {
-        resolved_interp = "/var/jb/bin/sh";
-      } else if (strcmp(interp, "/bin/bash") == 0 &&
-                 path::resolve("/var/jb/bin/bash", true, check_host) == 0 && access(check_host, R_OK) == 0) {
-        resolved_interp = "/var/jb/bin/bash";
-      } else if (strcmp(interp, "/usr/bin/env") == 0 &&
-                 path::resolve("/var/jb/usr/bin/env", true, check_host) == 0 && access(check_host, R_OK) == 0) {
-        resolved_interp = "/var/jb/usr/bin/env";
-      }
-    }
-    int extra = opt ? 2 : 1;
+    int extra = opt[0] ? 2 : 1;
     int tail = argc > 1 ? argc - 1 : 0;
     int new_argc = extra + 1 + tail;
     char** new_argv = static_cast<char**>(calloc(static_cast<size_t>(new_argc + 1), sizeof(char*)));
     if (!new_argv) break;
     int idx = 0;
     new_argv[idx++] = strdup(resolved_interp);
-    if (opt) new_argv[idx++] = strdup(opt);
+    if (opt[0]) new_argv[idx++] = strdup(opt);
     new_argv[idx++] = strdup(path_buf);
     for (int i = 1; i < argc; ++i) new_argv[idx++] = argv[i];
     if (argc > 0) free(argv[0]);
@@ -1289,6 +1345,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   }
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
 
   short flags = 0;
   uint64_t fa = 0, pa = 0;
@@ -1586,11 +1643,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
       int type, fd;
       memcpy(&type, act, 4);
       memcpy(&fd, act + 4, 4);
-      if (type >= 0 && type <= 3 && (fileport::is_endpoint(fd) || is_image_fd(fd))) continue;
+      if (type >= 0 && type <= 3 && trap::is_internal_fd(fd)) continue;
       if (type == 2) {
         int nfd;
         memcpy(&nfd, act + 8, 4);
-        if (fileport::is_endpoint(nfd) || is_image_fd(nfd)) continue;
+        if (trap::is_internal_fd(nfd)) continue;
         if (nfd >= 0 && nfd < 1024) keep[nfd] = true;
       } else if (fd >= 0 && fd < 1024 && type != 1) keep[fd] = true;
       // POSIX_SPAWN_SETEXEC keeps this process's kevent state (no reset_after_fork): drop
@@ -1632,7 +1689,13 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
           }
           break;
         }
-        case 3: { int fl = fcntl(fd, F_GETFD); if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC); break; }
+        case 3: {
+          if (!trap::is_internal_fd(fd)) {
+            int fl = fcntl(fd, F_GETFD);
+            if (fl >= 0) fcntl(fd, F_SETFD, fl & ~FD_CLOEXEC);
+          }
+          break;
+        }
         case 5:  // CHDIR
           if (path::chdir(reinterpret_cast<const char*>(act + 8)) == 0) set_cwd(path::process_cwd());
           break;
@@ -1642,7 +1705,7 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
   }
   if (flags & 0x4000) {  // CLOEXEC_DEFAULT: descriptors no action named are closed
     for (int fd = 0; fd < 1024; ++fd)
-      if (!keep[fd] && fd != kLogFd) {
+      if (!keep[fd] && !trap::is_internal_fd(fd)) {
         if (setexec) kevent::fd_gone(fd);
         trap::net_fd_closed(fd);
         trap::close_guest_slot(fd);
@@ -1749,28 +1812,22 @@ trap::Sys fork() {
   return trap::Sys::ok(static_cast<uint64_t>(pid), 1);
 }
 
-// Close the guest descriptors marked FD_CLOEXEC before loading a new image. Kernel-owned
-// descriptors never carry FD_CLOEXEC, so only the guest's own are closed here.
+// Close guest descriptors marked FD_CLOEXEC before loading a new image. Each check and
+// close is under the descriptor slot lock, and kernel-owned descriptors are skipped.
 static void close_cloexec_fds() {
   DIR* d = opendir("/proc/self/fd");
   if (!d) return;
   const int self_fd = dirfd(d);
-  std::vector<int> close_fds;
+  std::vector<int> fds;
   while (dirent* e = readdir(d)) {
     if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
     char* end = nullptr;
     long v = strtol(e->d_name, &end, 10);
     if (!end || *end || v < 0 || v > INT32_MAX || static_cast<int>(v) == self_fd) continue;
-    const int fd = static_cast<int>(v);
-    const int fl = fcntl(fd, F_GETFD);
-    if (fl >= 0 && (fl & FD_CLOEXEC)) close_fds.push_back(fd);
+    fds.push_back(static_cast<int>(v));
   }
   closedir(d);
-  for (int fd : close_fds) {
-    kevent::fd_closed(fd);
-    trap::net_fd_closed(fd);
-    trap::close_guest_slot(fd);
-  }
+  for (int fd : fds) trap::close_cloexec_guest_slot(fd);
 }
 
 // execve(path, argv, envp)
@@ -1779,6 +1836,7 @@ trap::Sys execve(trap::Ctx& c, const uint64_t* a) {
   const char* gpath = reinterpret_cast<const char*>(a[0]);
   if (int e = path::resolve(gpath, true, hpath, canonical)) return trap::Sys::fail(e);
   if (access(hpath, X_OK) != 0) return trap::Sys::fail(d::err(errno));
+  if (int e = validate_exec_image(canonical)) return trap::Sys::fail(e);
   if (!trap::begin_open_exec()) return trap::Sys::fail(d::EBUSY_);
   char** argv = copy_strings(a[1]);
   const char* added[18];

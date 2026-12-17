@@ -25,6 +25,11 @@ static void run_child(void) {
   _exit(127);
 }
 
+static void run_errno_child(void) {
+  execv(g_script, g_argv);
+  _exit(errno);
+}
+
 // When the kernel starts the copied test binary as an interpreter, argv is
 // [interpreter, optional-arg?, script-path, original argv[1..]].
 static void interpret(int argc, char** argv) {
@@ -128,6 +133,16 @@ int main(int argc, char** argv) {
     REC("write -opt script", "failed");
   } else {
     abi_child("shebang optional argument", run_child);
+  }
+
+  snprintf(shebang, sizeof shebang, "#!%s\n", interp);
+  chmod(interp, 0644);
+  g_argv[0] = path;
+  g_argv[1] = NULL;
+  if (write_script(path, shebang) != 0) {
+    REC("write non-executable interpreter script", "failed");
+  } else {
+    abi_child("shebang non-executable interpreter", run_errno_child);
   }
 
   unlink(path);

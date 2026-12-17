@@ -1796,6 +1796,18 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
         *out = Sys::ok(0);
         return true;
       }
+      // XNU accepts bulk listings only with the required attributes and no volume
+      // group; check the whole attrlist before reading entries, whose offset moves.
+      uint32_t al[6];
+      if (!copy_in(al, a[1], sizeof al)) {
+        *out = Sys::fail(d::EFAULT_);
+        return true;
+      }
+      constexpr uint32_t kRequired = 0x1u /*ATTR_CMN_NAME*/ | 0x80000000u /*RETURNED_ATTRS*/;
+      if (al[2] || (al[1] & kRequired) != kRequired || (al[5] & 0x3u /*ATTR_FORK_VALIDMASK*/)) {
+        *out = Sys::fail(d::EINVAL_);
+        return true;
+      }
       char dir_host[path::kMax];
       path::resolve(dir_guest, true, dir_host);
       char ch[path::kMax], cg[path::kMax];
@@ -1841,8 +1853,9 @@ bool fs_call(Ctx& c, int n, const uint64_t* a, Sys* out) {
           uint64_t left = a[3] - used;
           alignas(8) uint8_t rec[8192];
           Sys r = do_getattrlist(ch, cg, a[1], reinterpret_cast<uint64_t>(rec), sizeof rec - 8,
-                                 1 /*NOFOLLOW*/ | (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/), -1, false,
-                                 /*listed=*/true);
+                                 1 /*NOFOLLOW*/ | 0x20 /*FSOPT_ATTR_CMN_EXTENDED*/ |
+                                     (a[4] & 0x8 /*FSOPT_PACK_INVAL_ATTRS*/),
+                                 -1, false, /*listed=*/true);
           uint32_t len = 0;
           memcpy(&len, rec, 4);
           // Records are 8-byte aligned and their length includes the padding (fts walks

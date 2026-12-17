@@ -1184,13 +1184,21 @@ Sys do_fcntl(const uint64_t* a) {
       if (cmd == 74) return Sys::ok((flags & O_NOATIME) != 0);
       return host(fcntl(fd, F_SETFL, arg ? flags | O_NOATIME : flags & ~O_NOATIME));
     }
-    case 0: return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
-    case 67: return duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    case 0: {
+      if (is_internal_fd(fd)) return Sys::fail(d::EBADF_);
+      return duplicated(fd, fcntl(fd, F_DUPFD, static_cast<int>(arg)));
+    }
+    case 67: {
+      if (is_internal_fd(fd)) return Sys::fail(d::EBADF_);
+      return duplicated(fd, fcntl(fd, F_DUPFD_CLOEXEC, static_cast<int>(arg)));
+    }
     case 1: {
       int flags = fcntl(fd, F_GETFD);
       return flags < 0 ? host(flags) : Sys::ok(flags | necp_clofork(fd));
     }
     case 2: {
+      if (is_internal_fd(fd)) return Sys::fail(d::EBADF_);
+      Hold guard(fd_slot(fd));
       int r = fcntl(fd, F_SETFD, static_cast<int>(arg));
       if (!r) necp_clofork(fd, static_cast<int>(arg & 2));
       return host(r);
@@ -1954,6 +1962,16 @@ bool is_open_receiver(int fd) {
   return false;
 }
 
+// Descriptors ikernel opened for itself: the log, fileport endpoints and private
+// duplicates, image handles, and the kevent/network/wifi/socket internals. proc_info
+// hides them from guest listings and guest flag changes treat them as EBADF.
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  return fd == kLogFd || is_open_receiver(fd) || fileport::is_internal_fd(fd) ||
+         proc::is_image_fd(fd) || kevent::is_internal_fd(fd) || net_is_internal_fd(fd) ||
+         wifi::is_internal_fd(fd);
+}
+
 bool synthetic_device(const char* host_path) {
   bool raw;
   uint32_t rdev;
@@ -1988,6 +2006,21 @@ void reset_fd_slots_after_fork() {
 int close_guest_slot(int fd) {
   Hold guard(fd_slot(fd));
   return change_fd(fd, [&] { return close(fd); });
+}
+
+// In-place exec: validate and close one guest close-on-exec slot while holding the
+// slot stripe, so a concurrent close/dup2 cannot replace it between the check and close.
+int close_cloexec_guest_slot(int fd) {
+  Hold guard(fd_slot(fd));
+  if (is_internal_fd(fd)) return 0;
+  const int flags = fcntl(fd, F_GETFD);
+  if (flags < 0 || !(flags & FD_CLOEXEC)) return 0;
+  if (int err = kevent::fd_closed(fd)) return err;
+  net_fd_closed(fd);
+  const int lo = net_lo_closing(fd);
+  const int r = change_fd(fd, [&] { return close(fd); });
+  net_lo_closed(lo);
+  return r;
 }
 
 int replace_guest_slot(int from, int to, int flags) {
@@ -2360,7 +2393,9 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
       // (fd, guard*, guardflags, nguard*, nguardflags, fdflagsp*): guards are not enforced
       // here, but preserve XNU's FD_CLOEXEC transition and return the previous fd flags.
       int fd = static_cast<int>(a[0]);
+      if (is_internal_fd(fd)) return Sys::fail(d::EBADF_);
       if (a[5] && !vm::range_in_guest(a[5], sizeof(int))) return Sys::fail(d::EFAULT_);
+      Hold guard(fd_slot(fd));
       int old_flags = fcntl(fd, F_GETFD);
       if (old_flags < 0) return Sys::fail(d::err(errno));
       int new_flags = old_flags;
@@ -2628,9 +2663,11 @@ Sys bsd(Ctx& c, int n, const uint64_t* a) {
         case 0x4004667fu:  // FIONREAD
           return host(ioctl(static_cast<int>(a[0]), 0x541B, gp<void>(a[2])));
         case 0x20006601u:  // FIOCLEX
-          return host(fcntl(static_cast<int>(a[0]), F_SETFD, FD_CLOEXEC));
-        case 0x20006602u:  // FIONCLEX
-          return host(fcntl(static_cast<int>(a[0]), F_SETFD, 0));
+        case 0x20006602u: {  // FIONCLEX
+          if (is_internal_fd(fd)) return Sys::fail(d::EBADF_);
+          Hold guard(fd_slot(fd));
+          return host(fcntl(fd, F_SETFD, req == 0x20006601u ? FD_CLOEXEC : 0));
+        }
         case 0x40046501u:  // SIOCGKEVID: the id of the last event
           if (a[2]) memset(gp<void>(a[2]), 0, 4);
           return Sys::ok();

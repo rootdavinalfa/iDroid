@@ -1,4 +1,5 @@
 shebang exit: exit 7
 shebang arguments: exit 9
 shebang optional argument: exit 11
+shebang non-executable interpreter: exit 13
 end: reached
