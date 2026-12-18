@@ -34,6 +34,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "gen/trap_names.inc"
 #include "identity.h"
 #include "kevent.h"
@@ -3476,6 +3477,18 @@ void start_route_watch() {
     if (fd >= 0 && inotify_add_watch(fd, home.c_str(), IN_MOVED_TO | IN_DELETE) < 0) {
       close(fd);
       fd = -1;
+    }
+    // Keep the watcher above the guest's low range so spawn/SETEXEC file actions can
+    // still redirect low descriptors; a relocation failure falls back to periodic checks.
+    if (fd >= 0 && fd < fileport::kPrivate) {
+      const int high = fcntl(fd, F_DUPFD, fileport::kPrivate);
+      if (high >= 0) {
+        close(fd);
+        fd = high;
+      } else {
+        close(fd);
+        fd = -1;
+      }
     }
   }
   if (kevent::watch_network(fd)) g_route_source = fd;

@@ -32,6 +32,7 @@
 #include "../../kernel/gen/trap_names.inc"
 #include "../../kernel/commpage.h"
 #include "../../kernel/darwin.h"
+#include "../../kernel/fileport.h"
 #include "../../kernel/identity.h"
 #include "../../kernel/path.h"
 #include "../../kernel/network_route.h"
@@ -390,6 +391,7 @@ static void necp_monitor() {
   auto a = call(B_necp_open, {}), b = call(B_necp_open, {});
   int first = int(a.v0), second = int(b.v0);
   check("NECP clients on two descriptors", !a.err && !b.err && add(first) && add(first) && add(second));
+  check("NECP route watcher uses a private descriptor", route_source >= fileport::kPrivate);
   check("NECP initial results drained", consume(first, false) && readable(first) &&
         consume(first, false) && consume(second, false) && !readable(first) && !readable(second));
   check("NECP offline en0 has no routed or DNS flags", details(first, 0, 0));

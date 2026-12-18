@@ -926,22 +926,34 @@ void* proc_main(void*) {
   return nullptr;
 }
 
-void start_threads() {
-  if (g_threads_started) return;
-  g_threads_started = true;
-  g_epoll = epoll_create1(0);
-  // Keep it above the guest's low range so spawn/SETEXEC file actions can redirect low
-  // descriptors that would otherwise collide with it.
-  if (g_epoll >= 0 && g_epoll < fileport::kPrivate) {
-    const int high = fcntl(g_epoll, F_DUPFD, fileport::kPrivate);
-    if (high >= 0) {
-      close(g_epoll);
-      g_epoll = high;
+int start_threads() {
+  if (g_threads_started) return 0;
+  {
+    // The fork path locks g_edge_lock (kevent::before_fork), so a concurrent fork cannot
+    // observe both the low epoll descriptor and its private duplicate.
+    Hold eh(g_edge_lock);
+    if (g_threads_started) return 0;
+    int fd = epoll_create1(0);
+    if (fd < 0) return d::err(errno);
+    // Keep it above the guest's low range so spawn/SETEXEC file actions can redirect low
+    // descriptors that would otherwise collide with it.
+    if (fd < fileport::kPrivate) {
+      const int high = fcntl(fd, F_DUPFD, fileport::kPrivate);
+      if (high < 0) {
+        const int error = d::err(errno);
+        close(fd);
+        return error;
+      }
+      close(fd);
+      fd = high;
     }
+    g_epoll = fd;
+    g_threads_started = true;
   }
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);
+  return 0;
 }
 
 void kick_timers() {
@@ -2242,7 +2254,7 @@ void watch_processes() {
 
 bool watch_network(int fd) {
   KevHold h;
-  start_threads();
+  if (start_threads() != 0) return false;
   kick_timers();
   if (fd < 0) return true;  // periodic checks only
   epoll_event ev{};
@@ -2258,7 +2270,7 @@ bool is_kqueue(int fd) {
 
 trap::Sys kqueue_create() {
   KevHold h;
-  start_threads();
+  if (int error = start_threads()) return trap::Sys::fail(error);
   for (int pass = 0; pass < 2; ++pass) {
     if (pass == 1 && reclaim_closed_kqs() == 0) break;
     for (int i = 0; i < kMaxKqs; ++i) {
@@ -2363,7 +2375,7 @@ trap::Sys kevent(trap::Ctx& c, int which, const uint64_t* a) {
   bool done_now = false;
   {
     KevHold h;
-    start_threads();
+    if (int error = start_threads()) return trap::Sys::fail(error);
     if (flags & (KEVENT_FLAG_WORKQ | KEVENT_FLAG_WORKQ_MANAGER)) kq = workq_kq();
     else kq = kq_from_fd(static_cast<int>(a[0]));
     if (kq < 0) return trap::Sys::fail(d::EBADF_);

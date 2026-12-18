@@ -24,6 +24,8 @@
 #include <sys/fileport.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
+#include <sys/resource.h>
+#include <sys/syscall.h>
 #include <sys/wait.h>
 #include <unistd.h>
 
@@ -34,6 +36,12 @@ static const int kLogFdProbe = 1000;
 static const int kFileportProbe = 2000;
 static const int kCloexecProbe = 42;
 static const int kSetexecKeep = 800;
+
+static bool fd_table_small_enough(void) {
+  struct rlimit limit;
+  assert(getrlimit(RLIMIT_NOFILE, &limit) == 0);
+  return limit.rlim_cur <= 65536;
+}
 
 static void assert_protected_flags(int fd) {
   errno = 0;
@@ -167,13 +175,15 @@ static void setexec_round(const char* program) {
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
-static int check_after_kqueue_setexec(void) {
+static int check_fd_is_dev_null(int fd) {
   struct stat out, expected;
-  return fstat(3, &out) == 0 && S_ISCHR(out.st_mode) && stat("/dev/null", &expected) == 0 &&
+  return fstat(fd, &out) == 0 && S_ISCHR(out.st_mode) && stat("/dev/null", &expected) == 0 &&
                  out.st_rdev == expected.st_rdev
              ? 0
              : 1;
 }
+
+static int check_after_kqueue_setexec(void) { return check_fd_is_dev_null(3); }
 
 static void check_kqueue_setexec(const char* program) {
   pid_t child = fork();
@@ -198,6 +208,71 @@ static void check_kqueue_setexec(const char* program) {
   assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
 }
 
+enum { sys_necp_open = 501, sys_necp_client_action = 502 };
+
+static int check_after_necp_setexec(void) { return check_fd_is_dev_null(4); }
+
+static void check_necp_setexec(const char* program) {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    alarm(5);
+    for (int fd = 3; fd < 64; ++fd) (void)close(fd);
+    int nfd = (int)syscall(sys_necp_open, 0);
+    assert(nfd >= 0);
+    uint8_t params[9] = {250, 4, 0, 0, 0, 0, 0, 0, 0};
+    uint8_t id[16] = {0};
+    assert(syscall(sys_necp_client_action, nfd, 1, id, 16, params, 9) == 0);
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t fa;
+    assert(posix_spawnattr_init(&attr) == 0);
+    assert(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC) == 0);
+    assert(posix_spawn_file_actions_init(&fa) == 0);
+    assert(posix_spawn_file_actions_addopen(&fa, 4, "/dev/null", O_RDONLY, 0) == 0);
+    char* args[] = {(char*)program, (char*)"after-necp-setexec", NULL};
+    pid_t pid = 0;
+    int error = posix_spawn(&pid, program, &fa, &attr, args, environ);
+    _exit(error ? 2 : 3);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static void check_kqueue_relocation_failure(void) {
+  if (!fd_table_small_enough()) return;
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    alarm(30);
+    for (int fd = 3; fd < 64; ++fd) (void)close(fd);
+    int low1 = open("/dev/null", O_RDONLY);
+    int low2 = open("/dev/null", O_RDONLY);
+    assert(low1 == 3 && low2 == 4);
+    int high = -1;
+    for (;;) {
+      int fd = open("/dev/null", O_RDONLY);
+      if (fd < 0) break;
+      if (high < 0 && fd >= 2000) high = fd;
+    }
+    assert(errno == EMFILE && high >= 0);
+    assert(close(low1) == 0 && close(low2) == 0);
+    errno = 0;
+    assert(kqueue() == -1 && errno == EMFILE);
+    int probe = open("/dev/null", O_RDONLY);
+    assert(probe == 3);
+    assert(close(probe) == 0);
+    assert(close(high) == 0);
+    int kq = kqueue();
+    assert(kq >= 0);
+    assert(close(kq) == 0);
+    _exit(0);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
 static int check_after_full_table(void) {
   int fd = open("/dev/null", O_RDONLY);
   if (fd < 0) return 1;
@@ -206,10 +281,11 @@ static int check_after_full_table(void) {
 }
 
 static void check_full_table_exec(const char* program) {
+  if (!fd_table_small_enough()) return;
   pid_t child = fork();
   assert(child >= 0);
   if (!child) {
-    alarm(10);
+    alarm(30);
     while (open("/dev/null", O_RDONLY | O_CLOEXEC) >= 0) {}
     assert(errno == EMFILE);
     char* args[] = {(char*)program, (char*)"after-full-table", NULL};
@@ -497,6 +573,7 @@ int main(int argc, char** argv) {
   if (argc == 3 && !strcmp(argv[1], "after-range")) return check_after_range(argv[2]);
   if (argc == 2 && !strcmp(argv[1], "after-full-table")) return check_after_full_table();
   if (argc == 2 && !strcmp(argv[1], "after-kqueue-setexec")) return check_after_kqueue_setexec();
+  if (argc == 2 && !strcmp(argv[1], "after-necp-setexec")) return check_after_necp_setexec();
   if (argc == 2 && !strcmp(argv[1], "setexec-after")) return check_after_setexec();
   if ((argc == 2 || argc == 3) && !strcmp(argv[argc - 1], "setexec-chdir-child")) return 0;
   if (argc == 3 && !strcmp(argv[2], "locked-script")) return 0;
@@ -514,7 +591,9 @@ int main(int argc, char** argv) {
   assert_protected_flags(kFileportProbe);
   check_fifo_spawn();
   check_full_table_exec(argv[0]);
+  check_kqueue_relocation_failure();
   check_kqueue_setexec(argv[0]);
+  check_necp_setexec(argv[0]);
   setexec_round(argv[0]);
   check_spawn_record_lock(argv[0]);
   check_chdir_relative_spawn(argv[0]);
