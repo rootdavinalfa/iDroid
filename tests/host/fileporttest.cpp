@@ -79,6 +79,43 @@ static void sender_exit(int fd) {
   shm::free(key);
 }
 
+// A forked child must not keep the relay server's closed held slots as internal
+// descriptors, or a guest descriptor later reusing one of those numbers is treated
+// as kernel-owned.
+static void relay_child_reuse() {
+  bool before[512] = {};
+  for (int i = 0; i < 512; ++i)
+    before[i] = fileport::is_internal_fd(fileport::kPrivate + i);
+  int fd = open("/dev/null", O_RDONLY);
+  assert(fd >= 0);
+  uint64_t key = fileport::keep(fd);
+  assert(key);
+  bool any_new = false;
+  for (int i = 0; i < 512; ++i)
+    if (!before[i] && fileport::is_internal_fd(fileport::kPrivate + i)) any_new = true;
+  assert(any_new);
+
+  pid_t child = child_process();
+  if (!child) {
+    int new_fd = -1;
+    for (int i = 0; i < 512; ++i) {
+      if (before[i]) continue;
+      int slot = fileport::kPrivate + i;
+      assert(!fileport::is_internal_fd(slot));
+      if (new_fd < 0) new_fd = slot;
+    }
+    assert(new_fd >= 0);
+    assert(dup2(fd, new_fd) == new_fd);
+    assert(!fileport::is_internal_fd(new_fd));
+    assert(fcntl(new_fd, F_SETFD, FD_CLOEXEC) == 0);
+    close(new_fd);
+    _exit(0);
+  }
+  reap(child);
+  fileport::port_gone(key);
+  close(fd);
+}
+
 static void read_only() {
   const char* dir = getenv("TMPDIR");
   if (!dir) dir = access("/tmp", W_OK) ? "/data/local/tmp" : "/tmp";
@@ -236,6 +273,7 @@ int main() {
   reap(child);
   ipc::init(100);
   fileport::init(false);
+  relay_child_reuse();
   read_only();
   lifetime(false);
   lifetime(true);

@@ -972,7 +972,6 @@ bool surface_ram(int* fd, uint64_t* size) {
   std::lock_guard<std::mutex> hold(g_ram_lock);
   int cached = g_ram_fd.load(std::memory_order_relaxed);
   if (cached == -1) {
-    g_ram_fd.store(-2, std::memory_order_relaxed);
     const int link = dial();
     if (link >= 0) {
       gpulink::Request rq{};
@@ -999,9 +998,14 @@ bool surface_ram(int* fd, uint64_t* size) {
             g_ram_fd.store(file, std::memory_order_release);
             g_ram_size = rp.out[0];
             cached = file;
+          } else {
+            // Private descriptor pressure is transient: retry on a later request.
+            g_ram_fd.store(-1, std::memory_order_relaxed);
           }
-        } else if (file >= 0) {
-          ::close(file);
+        } else {
+          if (file >= 0) ::close(file);
+          // The host answered without surface RAM: no later request will find it.
+          g_ram_fd.store(-2, std::memory_order_relaxed);
         }
       }
       ::close(link);
@@ -1014,7 +1018,13 @@ bool surface_ram(int* fd, uint64_t* size) {
   return true;
 }
 
-bool is_internal_fd(int fd) { return fd >= 0 && fd == g_ram_fd.load(std::memory_order_acquire); }
+bool is_internal_fd(int fd) {
+  if (fd < 0) return false;
+  if (fd == g_ram_fd.load(std::memory_order_acquire)) return true;
+  // g_plain_all holds every clientless socket, idle (also in g_plain) or in flight.
+  std::lock_guard<std::mutex> hold(g_plain_lock);
+  return std::find(g_plain_all.begin(), g_plain_all.end(), fd) != g_plain_all.end();
+}
 
 void surface_lock(uint32_t id, bool read_only) { any_call(gpulink::kSurfaceLock, {id, read_only ? 1u : 0u}); }
 

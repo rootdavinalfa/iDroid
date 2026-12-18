@@ -20,6 +20,7 @@
 #include <signal.h>
 #include <sys/mman.h>
 #include <sys/prctl.h>
+#include <sys/resource.h>
 #include <sys/stat.h>
 #include <sys/sysinfo.h>
 #include <sys/wait.h>
@@ -29,6 +30,7 @@
 #include <atomic>
 #include <cerrno>
 #include <chrono>
+#include <climits>
 #include <cstdlib>
 #include <cstdio>
 #include <cstring>
@@ -574,14 +576,15 @@ static bool parse_shebang(char* hdr, ssize_t n, char* interp, size_t interp_cap,
   return true;
 }
 
-// Checks an exec target and every #! interpreter it names can be executed, before the
-// old image is replaced. Returns 0 or the errno execve would fail with. Runs in a
-// private file table so closing the inspected files cannot release the caller's record
+// Checks an exec target and the one #! interpreter it may name can be executed, before
+// the old image is replaced. Returns 0 or the errno execve would fail with. XNU allows a
+// single shebang layer: an interpreter that is itself a script fails with ENOEXEC. Runs in
+// a private file table so closing the inspected files cannot release the caller's record
 // locks; non-blocking open plus fstat refuse FIFOs before reading them.
 static int validate_exec_image_impl(const char* path_in, const char* base) {
   char path_buf[path::kMax];
   snprintf(path_buf, sizeof path_buf, "%s", path_in);
-  for (int depth = 0; depth < 4; ++depth) {
+  for (int depth = 0; depth < 2; ++depth) {
     char host_path[path::kMax];
     int e = path::resolve(path_buf, true, host_path, nullptr, base);
     if (e) return e;
@@ -608,6 +611,7 @@ static int validate_exec_image_impl(const char* path_in, const char* base) {
     if (n < 0) return read_error;
     char interp[path::kMax], opt[path::kMax];
     if (!parse_shebang(hdr, n, interp, sizeof interp, opt, sizeof opt)) return 0;
+    if (depth == 1) return d::err(ENOEXEC);
     char resolved[path::kMax];
     if ((e = resolve_interpreter(interp, resolved, sizeof resolved, base)) != 0) return e;
     snprintf(path_buf, sizeof path_buf, "%s", resolved);
@@ -658,8 +662,8 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
   for (int i = 0; i < nenv; ++i) envp[i] = strdup(envp_in[i]);
 
   // Support #! shebang scripts, as XNU's exec does (package maintainer scripts,
-  // /var/jb CLI scripts).
-  for (int depth = 0; depth < 4; ++depth) {
+  // /var/jb CLI scripts), with XNU's single interpreter layer.
+  for (int depth = 0; depth < 2; ++depth) {
     char host_path[path::kMax];
     if (path::resolve(path_buf, true, host_path) != 0) break;
     int sfd = open(host_path, O_RDONLY | O_CLOEXEC);
@@ -669,6 +673,9 @@ void exec_image(const char* path_in, const char* const* argv_in, const char* con
     close(sfd);
     char interp[path::kMax], opt[path::kMax];
     if (!parse_shebang(hdr, n, interp, sizeof interp, opt, sizeof opt)) break;
+    // A nested script is refused before the image is replaced; validation already
+    // returned ENOEXEC, so leave the script for the loader if a race got here.
+    if (depth == 1) break;
     char resolved_interp[path::kMax];
     if (int e = resolve_interpreter(interp, resolved_interp, sizeof resolved_interp)) {
       logf("ikernel: cannot exec %s: interpreter %s: errno %d", path_buf, interp, e);
@@ -1702,6 +1709,11 @@ trap::Sys posix_spawn(trap::Ctx& c, const uint64_t* a) {
     trap::reset_sync_after_fork();
     guest_signals_on_fork(current_thread());
     trap::necp_reset(trap::NecpReset::Spawn);
+  } else {
+    // No fork runs fork_guest's child cwd transition. Materialize a thread-specific cwd
+    // so file actions and the final path resolution use the directory validation used.
+    path::fork_child();
+    set_cwd(path::process_cwd());
   }
   // File actions.
   bool keep[1025] = {};
@@ -1886,18 +1898,26 @@ trap::Sys fork() {
 // close is under the descriptor slot lock, and kernel-owned descriptors are skipped.
 static void close_cloexec_fds() {
   DIR* d = opendir("/proc/self/fd");
-  if (!d) return;
-  const int self_fd = dirfd(d);
-  std::vector<int> fds;
-  while (dirent* e = readdir(d)) {
-    if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
-    char* end = nullptr;
-    long v = strtol(e->d_name, &end, 10);
-    if (!end || *end || v < 0 || v > INT32_MAX || static_cast<int>(v) == self_fd) continue;
-    fds.push_back(static_cast<int>(v));
+  if (d) {
+    const int self_fd = dirfd(d);
+    std::vector<int> fds;
+    while (dirent* e = readdir(d)) {
+      if (e->d_name[0] < '0' || e->d_name[0] > '9') continue;
+      char* end = nullptr;
+      long v = strtol(e->d_name, &end, 10);
+      if (!end || *end || v < 0 || v > INT32_MAX || static_cast<int>(v) == self_fd) continue;
+      fds.push_back(static_cast<int>(v));
+    }
+    closedir(d);
+    for (int fd : fds) trap::close_cloexec_guest_slot(fd);
+    return;
   }
-  closedir(d);
-  for (int fd : fds) trap::close_cloexec_guest_slot(fd);
+  // opendir needs a descriptor; when the table is full, scan the host's slots instead
+  // so close-on-exec can free the slots the new image needs.
+  struct rlimit limit;
+  if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur == RLIM_INFINITY) return;
+  const rlim_t max = std::min<rlim_t>(limit.rlim_cur, static_cast<rlim_t>(INT_MAX));
+  for (int fd = 0; static_cast<rlim_t>(fd) < max; ++fd) trap::close_cloexec_guest_slot(fd);
 }
 
 // execve(path, argv, envp)

@@ -29,6 +29,7 @@
 
 #include "commpage.h"
 #include "darwin.h"
+#include "fileport.h"
 #include "ipc.h"
 #include "lock.h"
 #include "log.h"
@@ -929,6 +930,15 @@ void start_threads() {
   if (g_threads_started) return;
   g_threads_started = true;
   g_epoll = epoll_create1(0);
+  // Keep it above the guest's low range so spawn/SETEXEC file actions can redirect low
+  // descriptors that would otherwise collide with it.
+  if (g_epoll >= 0 && g_epoll < fileport::kPrivate) {
+    const int high = fcntl(g_epoll, F_DUPFD, fileport::kPrivate);
+    if (high >= 0) {
+      close(g_epoll);
+      g_epoll = high;
+    }
+  }
   create_host_thread(&g_epoll_thread, nullptr, epoll_main, nullptr);
   create_host_thread(&g_timer_thread, nullptr, timer_main, nullptr);
   create_host_thread(&g_proc_thread, nullptr, proc_main, nullptr);

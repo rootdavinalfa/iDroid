@@ -26,6 +26,7 @@ static void run_child(void) {
 }
 
 static void run_errno_child(void) {
+  alarm(5);  // an unresolved FIFO must not block the test
   execv(g_script, g_argv);
   _exit(errno);
 }
@@ -145,6 +146,40 @@ int main(int argc, char** argv) {
     abi_child("shebang non-executable interpreter", run_errno_child);
   }
 
+  // XNU permits one #! layer; a nested interpreter script is ENOEXEC.
+  if (chmod(interp, 0755) != 0) REC("restore interpreter mode", "failed");
+  char nested[] = "/tmp/abi-shebang-nested-XXXXXX";
+  int nested_fd = mkstemp(nested);
+  if (nested_fd < 0) {
+    REC("nested script file", "errno=%d", errno);
+  } else {
+    close(nested_fd);
+    snprintf(shebang, sizeof shebang, "#!%s\n", interp);
+    if (write_script(nested, shebang) != 0) {
+      REC("write nested interpreter script", "failed");
+    } else {
+      snprintf(shebang, sizeof shebang, "#!%s\n", nested);
+      g_script = path;
+      g_argv[0] = path;
+      g_argv[1] = NULL;
+      if (write_script(path, shebang) != 0) {
+        REC("write nested script", "failed");
+      } else {
+        abi_child("shebang nested script", run_errno_child);
+      }
+    }
+    snprintf(shebang, sizeof shebang, "#!%s\n", path);
+    g_script = path;
+    g_argv[0] = path;
+    g_argv[1] = NULL;
+    if (write_script(path, shebang) != 0) {
+      REC("write self-referencing script", "failed");
+    } else {
+      abi_child("shebang self-referencing script", run_errno_child);
+    }
+    unlink(nested);
+  }
+
   char fifo[] = "/tmp/abi-shebang-fifo-XXXXXX";
   int fifo_tmp = mkstemp(fifo);
   if (fifo_tmp >= 0) {
@@ -166,6 +201,39 @@ int main(int argc, char** argv) {
     } else {
       abi_child("shebang fifo interpreter", run_errno_child);
     }
+
+    // Four scripts ending at a FIFO: XNU refuses the nested script before the FIFO.
+    char chain[4][PATH_MAX] = {};
+    int chain_ok = 1;
+    for (int i = 0; i < 4; ++i) {
+      snprintf(chain[i], sizeof chain[i], "/tmp/abi-shebang-chain%d-XXXXXX", i);
+      int cfd = mkstemp(chain[i]);
+      if (cfd < 0) {
+        chain_ok = 0;
+        break;
+      }
+      close(cfd);
+    }
+    if (chain_ok) {
+      for (int i = 0; i < 4; ++i) {
+        if (i == 3) snprintf(shebang, sizeof shebang, "#!%s\n", fifo);
+        else snprintf(shebang, sizeof shebang, "#!%s\n", chain[i + 1]);
+        if (write_script(chain[i], shebang) != 0) {
+          chain_ok = 0;
+          break;
+        }
+      }
+    }
+    if (chain_ok) {
+      g_script = chain[0];
+      g_argv[0] = chain[0];
+      g_argv[1] = NULL;
+      abi_child("shebang four scripts to fifo", run_errno_child);
+    } else {
+      REC("fifo chain fixture", "failed");
+    }
+    for (int i = 0; i < 4; ++i)
+      if (chain[i][0]) unlink(chain[i]);
     unlink(fifo);
   } else {
     REC("fifo fixture", "failed");

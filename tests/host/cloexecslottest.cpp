@@ -12,6 +12,7 @@
 #include <atomic>
 #include <cstdarg>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 
 #include "../../kernel/trap.h"
@@ -79,11 +80,21 @@ bool is_internal_fd(int) { return false; }
 }
 
 int main() {
-  char path_a[] = "/tmp/cloexec-slot-a.XXXXXX";
-  char path_b[] = "/tmp/cloexec-slot-b.XXXXXX";
+  const char* tmp = getenv("TMPDIR");
+  if (!tmp || !*tmp) tmp = access("/data/local/tmp", W_OK) == 0 ? "/data/local/tmp" : "/tmp";
+  char path_a[512], path_b[512];
+  if (snprintf(path_a, sizeof path_a, "%s/cloexec-slot-a.XXXXXX", tmp) >= (int)sizeof path_a ||
+      snprintf(path_b, sizeof path_b, "%s/cloexec-slot-b.XXXXXX", tmp) >= (int)sizeof path_b)
+    return 1;
   int target = mkstemp(path_a);
   int source = mkstemp(path_b);
-  if (target < 0 || source < 0) return 1;
+  if (target < 0 || source < 0) {
+    if (target >= 0) close(target);
+    if (source >= 0) close(source);
+    if (target >= 0) unlink(path_a);
+    if (source >= 0) unlink(path_b);
+    return 1;
+  }
   if (write(target, "AAAA", 4) != 4 || write(source, "BBBB", 4) != 4) return 1;
   if (fcntl(target, F_SETFD, FD_CLOEXEC) != 0) return 1;
 

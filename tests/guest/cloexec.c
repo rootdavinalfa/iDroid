@@ -5,6 +5,7 @@
 // spawn redirections after surface allocation, and spawn validation side effects (record
 // locks, CHDIR-relative paths and interpreters, FIFOs).
 #include <CoreFoundation/CoreFoundation.h>
+#include <IOKit/IOKitLib.h>
 #include <IOSurface/IOSurfaceRef.h>
 #include <assert.h>
 #include <dlfcn.h>
@@ -19,6 +20,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/event.h>
 #include <sys/fileport.h>
 #include <sys/ioctl.h>
 #include <sys/stat.h>
@@ -26,6 +28,7 @@
 #include <unistd.h>
 
 extern char** environ;
+extern int __pthread_chdir(const char* path);
 
 static const int kLogFdProbe = 1000;
 static const int kFileportProbe = 2000;
@@ -99,6 +102,15 @@ static int check_after_range(const char* path) {
   return 0;
 }
 
+static int open_gpu_event_client(void) {
+  io_service_t service = IOServiceGetMatchingService(0, IOServiceMatching("RgfxAccelerator"));
+  if (!service) return 0;
+  io_connect_t conn = MACH_PORT_NULL;
+  kern_return_t kr = IOServiceOpen(service, mach_task_self(), 0x52475345u, &conn);
+  IOObjectRelease(service);
+  return kr == KERN_SUCCESS && conn ? 1 : -1;
+}
+
 static int check_after_setexec(void) {
   struct stat st;
   assert(fstat(kLogFdProbe, &st) == 0);
@@ -111,6 +123,9 @@ static int check_after_setexec(void) {
   assert(memcmp(data, "keep", 4) == 0);
   errno = 0;
   assert(fcntl(kCloexecProbe, F_GETFD) == -1 && errno == EBADF);
+  // A range-wide CLOEXEC pass over a cached clientless GPU socket must not have
+  // closed it during SETEXEC.
+  assert(open_gpu_event_client() >= 0);
   _exit(0);
 }
 
@@ -130,6 +145,15 @@ static void setexec_round(const char* program) {
     assert(devnull >= 0 && dup2(devnull, kCloexecProbe) == kCloexecProbe);
     close(devnull);
     assert(fcntl(kCloexecProbe, F_SETFD, FD_CLOEXEC) == 0);
+    int gpu = open_gpu_event_client();
+    assert(gpu >= 0);
+    if (gpu > 0) {
+      for (int fd = 3; fd < 4096; ++fd) {
+        if (fd == kSetexecKeep || fd == kCloexecProbe) continue;
+        (void)fcntl(fd, F_SETFD, FD_CLOEXEC);
+        (void)ioctl(fd, FIOCLEX);
+      }
+    }
     posix_spawnattr_t attr;
     assert(posix_spawnattr_init(&attr) == 0);
     assert(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC) == 0);
@@ -137,6 +161,60 @@ static void setexec_round(const char* program) {
     pid_t pid = 0;
     int error = posix_spawn(&pid, program, NULL, &attr, args, environ);
     _exit(error ? 2 : 3);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static int check_after_kqueue_setexec(void) {
+  struct stat out, expected;
+  return fstat(3, &out) == 0 && S_ISCHR(out.st_mode) && stat("/dev/null", &expected) == 0 &&
+                 out.st_rdev == expected.st_rdev
+             ? 0
+             : 1;
+}
+
+static void check_kqueue_setexec(const char* program) {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    alarm(5);
+    for (int fd = 3; fd < 64; ++fd) (void)close(fd);
+    assert(kqueue() >= 0);
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t fa;
+    assert(posix_spawnattr_init(&attr) == 0);
+    assert(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC) == 0);
+    assert(posix_spawn_file_actions_init(&fa) == 0);
+    assert(posix_spawn_file_actions_addopen(&fa, 3, "/dev/null", O_RDONLY, 0) == 0);
+    char* args[] = {(char*)program, (char*)"after-kqueue-setexec", NULL};
+    pid_t pid = 0;
+    int error = posix_spawn(&pid, program, &fa, &attr, args, environ);
+    _exit(error ? 2 : 3);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+static int check_after_full_table(void) {
+  int fd = open("/dev/null", O_RDONLY);
+  if (fd < 0) return 1;
+  close(fd);
+  return 0;
+}
+
+static void check_full_table_exec(const char* program) {
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    alarm(10);
+    while (open("/dev/null", O_RDONLY | O_CLOEXEC) >= 0) {}
+    assert(errno == EMFILE);
+    char* args[] = {(char*)program, (char*)"after-full-table", NULL};
+    execv(program, args);
+    _exit(127);
   }
   int status = 0;
   assert(waitpid(child, &status, 0) == child);
@@ -307,6 +385,47 @@ static void check_chdir_relative_spawn(const char* program) {
   rmdir(root);
 }
 
+static void check_setexec_thread_chdir(const char* program) {
+  char root[] = "/tmp/cloexec-setexec-cwd-XXXXXX";
+  assert(mkdtemp(root) != NULL);
+  char a[PATH_MAX], b[PATH_MAX], bad[PATH_MAX], good[PATH_MAX], self[PATH_MAX];
+  snprintf(a, sizeof a, "%s/a", root);
+  snprintf(b, sizeof b, "%s/b", root);
+  snprintf(bad, sizeof bad, "%s/prog", a);
+  snprintf(good, sizeof good, "%s/prog", b);
+  assert(mkdir(a, 0755) == 0 && mkdir(b, 0755) == 0);
+  write_script_file(bad, "#!/nonexistent-cloexec-interp\n");
+  self_path(program, self, sizeof self);
+  char shebang[PATH_MAX + 16];
+  snprintf(shebang, sizeof shebang, "#!%s\n", self);
+  write_script_file(good, shebang);
+
+  pid_t child = fork();
+  assert(child >= 0);
+  if (!child) {
+    alarm(5);
+    assert(__pthread_chdir(a) == 0);
+    posix_spawnattr_t attr;
+    posix_spawn_file_actions_t fa;
+    assert(posix_spawnattr_init(&attr) == 0);
+    assert(posix_spawnattr_setflags(&attr, POSIX_SPAWN_SETEXEC) == 0);
+    assert(posix_spawn_file_actions_init(&fa) == 0);
+    add_chdir_action(&fa, b);
+    char* args[] = {(char*)"prog", (char*)"setexec-chdir-child", NULL};
+    pid_t pid = 0;
+    int error = posix_spawn(&pid, "prog", &fa, &attr, args, environ);
+    _exit(error ? 2 : 3);
+  }
+  int status = 0;
+  assert(waitpid(child, &status, 0) == child);
+  assert(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+  unlink(bad);
+  unlink(good);
+  rmdir(a);
+  rmdir(b);
+  rmdir(root);
+}
+
 static void check_fifo_spawn(void) {
   char root[] = "/tmp/cloexec-fifo-XXXXXX";
   assert(mkdtemp(root) != NULL);
@@ -376,7 +495,10 @@ static void check_spawn_redirection(const char* program) {
 
 int main(int argc, char** argv) {
   if (argc == 3 && !strcmp(argv[1], "after-range")) return check_after_range(argv[2]);
+  if (argc == 2 && !strcmp(argv[1], "after-full-table")) return check_after_full_table();
+  if (argc == 2 && !strcmp(argv[1], "after-kqueue-setexec")) return check_after_kqueue_setexec();
   if (argc == 2 && !strcmp(argv[1], "setexec-after")) return check_after_setexec();
+  if ((argc == 2 || argc == 3) && !strcmp(argv[argc - 1], "setexec-chdir-child")) return 0;
   if (argc == 3 && !strcmp(argv[2], "locked-script")) return 0;
   if (argc == 2 && !strcmp(argv[1], "chdir-child")) return 0;
   if (argc == 2 && !strcmp(argv[1], "spawn-redir-dup")) {
@@ -391,9 +513,12 @@ int main(int argc, char** argv) {
   assert_protected_flags(kLogFdProbe);
   assert_protected_flags(kFileportProbe);
   check_fifo_spawn();
+  check_full_table_exec(argv[0]);
+  check_kqueue_setexec(argv[0]);
   setexec_round(argv[0]);
   check_spawn_record_lock(argv[0]);
   check_chdir_relative_spawn(argv[0]);
+  check_setexec_thread_chdir(argv[0]);
 
   assert(fcntl(kCloexecProbe, F_GETFD) == -1 && errno == EBADF);
   int devnull = open("/dev/null", O_RDONLY);
